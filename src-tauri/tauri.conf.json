@@ -13,6 +13,8 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
+        "visible": false,
         "title": "轻签",
         "width": 360,
         "height": 620,
@@ -42,6 +44,9 @@
     ]
   },
   "plugins": {
+    "sql": {
+      "preload": ["sqlite:litenote.db"]
+    },
     "nsis": {
       "portable": true,
       "webviewInstallMode": {

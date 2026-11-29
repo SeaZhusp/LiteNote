@@ -37,7 +37,7 @@ export function useFocusWindowSize(
     if (!settingsReady) return;
     const resolved = resolveStoredFullSize(fullWindowWidth, fullWindowHeight);
     fullSizeRef.current = resolved;
-    if (!focusMode) {
+    if (!focusMode || prevFocusMode.current === null) {
       focusWidthRef.current = resolved.width;
     }
 

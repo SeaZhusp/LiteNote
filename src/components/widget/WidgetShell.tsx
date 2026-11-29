@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   DndContext,
   DragOverlay,
@@ -23,6 +23,8 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { useTodoStore } from "@/stores/todoStore";
 import type { TodoColorId } from "@/types/todo";
 import { generateExportContent, saveTxt } from "@/lib/exportTodos";
+import { db } from "@/lib/db";
+import { currentListId, LISTS_EVENT, NEW_LIST_EVENT, type TodoListInfo } from "@/lib/lists";
 import { ClockSection } from "./ClockSection";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DatePicker } from "./DatePicker";
@@ -34,6 +36,7 @@ import { TodoContextMenu } from "./TodoContextMenu";
 import { TodoList } from "./TodoList";
 import { WeekCalendar } from "./WeekCalendar";
 import { FocusDragHandle } from "./FocusDragHandle";
+import { ListDialog, type ListAction } from "./ListDialog";
 
 /** 获取指定时间戳当天的开始时间（00:00:00） */
 function startOfDay(ts: number): number {
@@ -80,7 +83,9 @@ export function WidgetShell() {
   const lastTodoSuccess = useTodoStore((s) => s.lastSuccess);
   const clearTodoSuccess = useTodoStore((s) => s.clearSuccess);
   const setTodoSuccess = useTodoStore((s) => s.setSuccess);
-  const reloadFromDb = useTodoStore((s) => s.reloadFromDb);
+  const [lists, setLists] = useState<TodoListInfo[]>([]);
+  const [listAction, setListAction] = useState<ListAction | null>(null);
+  const [moveTodoId, setMoveTodoId] = useState<string | null>(null);
 
   // 周日历选中日期（null 表示不筛选）
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
@@ -117,6 +122,36 @@ export function WidgetShell() {
   }, [lastTodoSuccess, clearTodoSuccess]);
 
   const locale = useMemo(() => resolveLocale(localeMode), [localeMode]);
+  const listId = currentListId();
+  const currentList = lists.find((list) => list.id === listId) ?? { id: listId, name: "" };
+  const listTitle = currentList.name || t(locale, "appName");
+  const destinations = lists.filter((list) => list.id !== listId);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const cleanups: UnlistenFn[] = [];
+    const report = (error: unknown) => console.error("[LiteNote] 清单窗口初始化失败:", error);
+    const reload = async () => {
+      const result = await db.select<TodoListInfo[]>(
+        "SELECT id,name FROM lists WHERE deleted=0 ORDER BY id != 'default', rowid",
+      );
+      if (!disposed) setLists(result);
+    };
+    const takeCreateRequest = async () => {
+      if (!disposed && await invoke<boolean>("take_new_list_request")) setListAction("create");
+    };
+    const subscribe = async (event: string, handler: () => Promise<void>) => {
+      const unlisten = await listen(event, () => void handler().catch(report));
+      if (disposed) unlisten();
+      else cleanups.push(unlisten);
+    };
+    void Promise.all([
+      subscribe(LISTS_EVENT, reload).then(reload),
+      subscribe(NEW_LIST_EVENT, takeCreateRequest).then(takeCreateRequest),
+    ]).catch(report);
+    return () => { disposed = true; cleanups.forEach((unlisten) => unlisten()); };
+  }, []);
 
   const noop = useCallback(() => {}, []);
   const noopContextMenu = useCallback((_e: React.MouseEvent, _id: string) => {}, []);
@@ -210,34 +245,26 @@ export function WidgetShell() {
 
   useEffect(() => {
     document.documentElement.lang = locale === "zh-CN" ? "zh-CN" : "en";
-  }, [locale]);
+    if (settingsInitialized && isTauri()) {
+      void invoke("update_tray_locale", { chinese: locale === "zh-CN" }).catch(console.error);
+    }
+  }, [locale, settingsInitialized]);
 
-  // 从云端恢复待办后，刷新主列表
+  // Rust 刷新各清单，发起恢复的窗口负责显示成功提示。
   useEffect(() => {
     const handler = () => {
-      void reloadFromDb();
       setTodoSuccess(t(locale, "syncStatusOk"));
     };
     window.addEventListener("litenote-webdav-restored", handler);
     return () => window.removeEventListener("litenote-webdav-restored", handler);
-  }, [reloadFromDb, setTodoSuccess, locale]);
-
-  useEffect(() => {
-    void (async () => {
-      try {
-        await getCurrentWindow().setAlwaysOnTop(alwaysOnTop);
-      } catch {
-        /* 浏览器预览 */
-      }
-    })();
-  }, [alwaysOnTop]);
+  }, [setTodoSuccess, locale]);
 
   const handleHide = useCallback(async () => {
     try {
       // 通过 Rust 命令隐藏：先保存窗口状态再隐藏
-      await invoke("hide_main_window");
-    } catch {
-      /* 非 Tauri */
+      await invoke("hide_widget_window");
+    } catch (e) {
+      if (isTauri()) useTodoStore.setState({ lastError: String(e) });
     }
   }, []);
 
@@ -320,7 +347,7 @@ export function WidgetShell() {
           </div>
           {/* 内容层 - 文字永远清晰可见 */}
           <div className="relative z-10 flex h-full min-h-0 w-full flex-col">
-            <FocusDragHandle />
+            <FocusDragHandle title={listTitle} />
             <TodoList
               focusMode
               locale={locale}
@@ -350,12 +377,14 @@ export function WidgetShell() {
         <div className="relative z-10 flex h-full min-h-0 w-full flex-col">
         <HeaderBar
           locale={locale}
+          title={listTitle}
           alwaysOnTop={alwaysOnTop}
           locked={locked}
           onToggleAlwaysOnTop={() => setAlwaysOnTop(!alwaysOnTop)}
           onToggleLock={() => setLocked(!locked)}
           onOpenAbout={() => setShowAbout(true)}
           onOpenSettings={() => setShowSettings(true)}
+          onManageLists={() => setListAction("manage")}
           onHide={handleHide}
         />
 
@@ -505,12 +534,29 @@ export function WidgetShell() {
           onSetRecurrence={menuActions.onSetRecurrence}
           onClearRecurrence={menuActions.onClearRecurrence}
           onCopyTo={menuActions.onCopyTo}
+          onMoveToList={destinations.length ? () => {
+            setMoveTodoId(menuTodo.id);
+            setListAction("move");
+          } : undefined}
           onOpenNote={menuActions.onOpenNote}
         />
       ) : null}
 
       {!focusMode ? (
       <>
+      {listAction ? (
+        <ListDialog
+          key={listAction}
+          action={listAction}
+          locale={locale}
+          list={currentList}
+          destinations={destinations}
+          todoCount={todos.length}
+          todoId={moveTodoId}
+          onAction={setListAction}
+          onClose={() => setListAction(null)}
+        />
+      ) : null}
       <DatePicker
         locale={locale}
         open={dueDatePickerFor !== null}

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { Locale } from "@/i18n";
 import type { MessageKey } from "@/i18n/messages";
 import { t } from "@/i18n";
@@ -40,6 +40,7 @@ interface TodoContextMenuProps {
   onSetRecurrence: (type: RecurrenceType) => void;
   onClearRecurrence: () => void;
   onCopyTo: () => void;
+  onMoveToList?: () => void;
   onOpenNote: () => void;
 }
 
@@ -61,9 +62,24 @@ export function TodoContextMenu({
   onSetRecurrence,
   onClearRecurrence,
   onCopyTo,
+  onMoveToList,
   onOpenNote,
 }: TodoContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    if (!menu) return;
+    const position = () => {
+      menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4))}px`;
+      menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 4))}px`;
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(menu);
+    window.addEventListener("resize", position);
+    return () => { observer.disconnect(); window.removeEventListener("resize", position); };
+  }, [x, y]);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -91,11 +107,7 @@ export function TodoContextMenu({
   return (
     <div
       ref={ref}
-      className="fixed z-[150] min-w-[10rem] rounded-lg border border-neutral-200 bg-white py-1 shadow-lg"
-      style={{
-        left: Math.min(x, window.innerWidth - 220),
-        top: Math.min(y, window.innerHeight - 420),
-      }}
+      className="fixed z-[150] max-h-[calc(100%-8px)] min-w-[10rem] overflow-y-auto rounded-lg border border-neutral-200 bg-white py-1 shadow-lg"
       role="menu"
     >
       <button
@@ -259,6 +271,11 @@ export function TodoContextMenu({
         <button type="button" className={item} role="menuitem" onClick={() => { onCopyTo(); onClose(); }}>
           {mk("menuCopyTo")}
         </button>
+        {onMoveToList ? (
+          <button type="button" className={item} role="menuitem" onClick={() => { onMoveToList(); onClose(); }}>
+            {mk("moveToList")}
+          </button>
+        ) : null}
         {!isRecurring || !completed ? (
           <button type="button" className={item} role="menuitem" onClick={() => { onToggleDone(); onClose(); }}>
             {completed
