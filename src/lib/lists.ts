@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export const DEFAULT_LIST_ID = "default";
 export const LISTS_EVENT = "litenote-lists-updated";
-export const NEW_LIST_EVENT = "litenote-new-list-requested";
+export const LIST_DIALOG_EVENT = "litenote-list-dialog-requested";
 
 export interface TodoListInfo {
   id: string;

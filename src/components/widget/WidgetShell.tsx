@@ -24,7 +24,7 @@ import { useTodoStore } from "@/stores/todoStore";
 import type { TodoColorId } from "@/types/todo";
 import { generateExportContent, saveTxt } from "@/lib/exportTodos";
 import { db } from "@/lib/db";
-import { currentListId, LISTS_EVENT, NEW_LIST_EVENT, type TodoListInfo } from "@/lib/lists";
+import { currentListId, LIST_DIALOG_EVENT, LISTS_EVENT, type TodoListInfo } from "@/lib/lists";
 import { ClockSection } from "./ClockSection";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DatePicker } from "./DatePicker";
@@ -138,8 +138,10 @@ export function WidgetShell() {
       );
       if (!disposed) setLists(result);
     };
-    const takeCreateRequest = async () => {
-      if (!disposed && await invoke<boolean>("take_new_list_request")) setListAction("create");
+    const takeDialogRequest = async () => {
+      if (disposed) return;
+      const request = await invoke<"create" | "delete" | null>("take_list_dialog_request");
+      if (request) setListAction(request === "delete" ? "delete-any" : "create");
     };
     const subscribe = async (event: string, handler: () => Promise<void>) => {
       const unlisten = await listen(event, () => void handler().catch(report));
@@ -148,7 +150,7 @@ export function WidgetShell() {
     };
     void Promise.all([
       subscribe(LISTS_EVENT, reload).then(reload),
-      subscribe(NEW_LIST_EVENT, takeCreateRequest).then(takeCreateRequest),
+      subscribe(LIST_DIALOG_EVENT, takeDialogRequest).then(takeDialogRequest),
     ]).catch(report);
     return () => { disposed = true; cleanups.forEach((unlisten) => unlisten()); };
   }, []);
@@ -550,8 +552,7 @@ export function WidgetShell() {
           action={listAction}
           locale={locale}
           list={currentList}
-          destinations={destinations}
-          todoCount={todos.length}
+          lists={lists}
           todoId={moveTodoId}
           onAction={setListAction}
           onClose={() => setListAction(null)}

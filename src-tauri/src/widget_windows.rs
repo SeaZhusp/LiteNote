@@ -15,13 +15,20 @@ use crate::{
 
 const WIDGET_PREFIX: &str = "widget-";
 const TRAY_ID: &str = "litenote-tray";
-const NEW_LIST_EVENT: &str = "litenote-new-list-requested";
+const LIST_DIALOG_EVENT: &str = "litenote-list-dialog-requested";
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ListDialogRequest {
+    Create,
+    Delete,
+}
 
 #[derive(Default)]
 pub(crate) struct WidgetState {
     opening: Mutex<()>,
     last_active: Mutex<Option<String>>,
-    new_list_request: Mutex<Option<String>>,
+    list_dialog_request: Mutex<Option<(String, ListDialogRequest)>>,
 }
 
 pub(crate) fn list_id(label: &str) -> Option<&str> {
@@ -273,6 +280,9 @@ pub(crate) fn tray_menu<R: Runtime>(app: &AppHandle<R>) -> Result<Menu<R>, Strin
     let chinese = is_zh(&conn);
     let tr = |zh, en| if chinese { zh } else { en };
     let lists = lists::read_lists(&conn).map_err(lists::db_error)?;
+    let can_delete_list = lists
+        .iter()
+        .any(|list| !list.deleted && list.id != DEFAULT_ID);
     let menu = Menu::new(app).map_err(|e| e.to_string())?;
     let append = |id: &str, title: &str| -> tauri::Result<()> {
         menu.append(&MenuItem::with_id(app, id, title, true, None::<&str>)?)
@@ -311,6 +321,13 @@ pub(crate) fn tray_menu<R: Runtime>(app: &AppHandle<R>) -> Result<Menu<R>, Strin
             "tray_new_list",
             tr("新建清单…", "New list…"),
             true,
+            None::<&str>,
+        )?)?;
+        lists_menu.append(&MenuItem::with_id(
+            app,
+            "tray_delete_list",
+            tr("删除清单…", "Delete list…"),
+            can_delete_list,
             None::<&str>,
         )?)?;
         menu.append(&lists_menu)?;
@@ -362,6 +379,24 @@ pub(crate) fn toggle_setting<R: Runtime>(app: &AppHandle<R>, key: &str) -> Resul
     apply_setting(app, &id, key, !current)
 }
 
+fn request_list_dialog<R: Runtime>(
+    app: &AppHandle<R>,
+    request: ListDialogRequest,
+) -> Result<(), String> {
+    let id = active_id(app);
+    let label = label(&id);
+    show(app, &id, false)?;
+    if read_setting_bool(&lists::db(app)?, &window_key(&id, "focusMode"), false) {
+        apply_setting(app, &id, "focusMode", false)?;
+    }
+    *app.state::<WidgetState>()
+        .list_dialog_request
+        .lock()
+        .unwrap() = Some((label.clone(), request));
+    app.emit_to(label, LIST_DIALOG_EVENT, ())
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn on_tray_menu<R: Runtime>(app: &AppHandle<R>, event: &str) -> Result<(), String> {
     match event {
         "tray_quit" => {
@@ -369,17 +404,8 @@ pub(crate) fn on_tray_menu<R: Runtime>(app: &AppHandle<R>, event: &str) -> Resul
             Ok(())
         }
         "tray_show" => restore_visible(app, true),
-        "tray_new_list" => {
-            let id = active_id(app);
-            let label = label(&id);
-            show(app, &id, false)?;
-            *app.state::<WidgetState>().new_list_request.lock().unwrap() = Some(label.clone());
-            if read_setting_bool(&lists::db(app)?, &window_key(&id, "focusMode"), false) {
-                apply_setting(app, &id, "focusMode", false)?;
-            }
-            app.emit_to(label, NEW_LIST_EVENT, ())
-                .map_err(|e| e.to_string())
-        }
+        "tray_new_list" => request_list_dialog(app, ListDialogRequest::Create),
+        "tray_delete_list" => request_list_dialog(app, ListDialogRequest::Delete),
         "tray_mode_focus" => apply_setting(app, &active_id(app), "focusMode", true),
         "tray_mode_manage" => apply_setting(app, &active_id(app), "focusMode", false),
         "tray_always_on_top" => toggle_setting(app, "alwaysOnTop"),
@@ -446,14 +472,16 @@ pub(crate) fn set_always_on_top(window: WebviewWindow, enabled: bool) -> Result<
 }
 
 #[tauri::command]
-pub(crate) fn take_new_list_request(window: WebviewWindow) -> bool {
+pub(crate) fn take_list_dialog_request(window: WebviewWindow) -> Option<ListDialogRequest> {
     let state = window.state::<WidgetState>();
-    let mut pending = state.new_list_request.lock().unwrap();
-    if pending.as_deref() != Some(window.label()) {
-        return false;
+    let mut pending = state.list_dialog_request.lock().unwrap();
+    if pending
+        .as_ref()
+        .is_some_and(|(label, _)| label == window.label())
+    {
+        return pending.take().map(|(_, request)| request);
     }
-    pending.take();
-    true
+    None
 }
 
 #[tauri::command]
@@ -518,9 +546,11 @@ pub(crate) fn move_todo(
 #[tauri::command]
 pub(crate) fn delete_todo_list(
     window: WebviewWindow,
+    source_id: Option<String>,
     target_id: Option<String>,
 ) -> Result<(), String> {
-    let source = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
+    let current = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
+    let source = source_id.as_deref().unwrap_or(current);
     let app = window.app_handle();
     lists::delete_list_in_db(&mut lists::db(app)?, source, target_id.as_deref())?;
     if let Some(target) = target_id.as_deref() {

@@ -955,7 +955,7 @@ pub fn run() {
             widget_windows::hide_widget_window,
             widget_windows::set_focus_mode,
             widget_windows::set_always_on_top,
-            widget_windows::take_new_list_request,
+            widget_windows::take_list_dialog_request,
             widget_windows::update_tray_locale,
             widget_windows::create_todo_list,
             widget_windows::rename_todo_list,
