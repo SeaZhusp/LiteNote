@@ -513,8 +513,21 @@ pub(crate) async fn create_todo_list(app: AppHandle, name: String) -> Result<(),
 }
 
 #[tauri::command]
-pub(crate) fn rename_todo_list(window: WebviewWindow, name: String) -> Result<(), String> {
-    let id = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
+pub(crate) fn show_todo_list(app: AppHandle, list_id: String) -> Result<(), String> {
+    if !lists::active(&lists::db(&app)?, &list_id).map_err(lists::db_error)? {
+        return Err("清单不存在或已删除".into());
+    }
+    show(&app, &list_id, false)
+}
+
+#[tauri::command]
+pub(crate) fn rename_todo_list(
+    window: WebviewWindow,
+    name: String,
+    target_id: Option<String>,
+) -> Result<(), String> {
+    let current = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
+    let id = target_id.as_deref().unwrap_or(current);
     let app = window.app_handle();
     let name = lists::name(&name)?;
     let changed = lists::db(app)?

@@ -1,18 +1,25 @@
+import { useRef, useState } from "react";
 import type { Locale } from "@/i18n";
 import type { MessageKey } from "@/i18n/messages";
 import { t } from "@/i18n";
 import { Icon } from "@/components/Icon";
+import type { TodoListInfo } from "@/lib/lists";
+import { ListPopover } from "./ListPopover";
 
 interface HeaderBarProps {
   locale: Locale;
   title: string;
+  lists: TodoListInfo[];
+  currentListId: string;
   alwaysOnTop: boolean;
   locked: boolean;
   onToggleAlwaysOnTop: () => void;
   onToggleLock: () => void;
   onOpenSettings: () => void;
   onOpenAbout: () => void;
-  onManageLists: () => void;
+  onSelectList: (id: string) => void;
+  onDeleteEmptyList: (id: string) => void;
+  onDeleteListWithTodos: (id: string) => void;
   onHide: () => void;
 }
 
@@ -23,17 +30,24 @@ const iconStyle = { color: "var(--ln-theme-text)" } as React.CSSProperties;
 export function HeaderBar({
   locale,
   title,
+  lists,
+  currentListId,
   alwaysOnTop,
   locked,
   onToggleAlwaysOnTop,
   onToggleLock,
   onOpenSettings,
   onOpenAbout,
-  onManageLists,
+  onSelectList,
+  onDeleteEmptyList,
+  onDeleteListWithTodos,
   onHide,
 }: HeaderBarProps) {
+  const [listOpen, setListOpen] = useState(false);
+  const listButtonRef = useRef<HTMLButtonElement>(null);
   const mk = (key: MessageKey) => t(locale, key);
   return (
+    <>
     <header
       className={`flex h-11 shrink-0 select-none items-center px-1 ${locked ? "cursor-default" : "cursor-grab active:cursor-grabbing"}`}
       style={{ borderBottom: `1px solid var(--ln-theme-header-border)` }}
@@ -44,13 +58,15 @@ export function HeaderBar({
         data-tauri-drag-region={locked ? undefined : true}
       >
         <button
+          ref={listButtonRef}
           type="button"
           className="min-w-0 truncate rounded px-1 py-1.5 text-left text-sm font-semibold hover:bg-white/20"
           style={iconStyle}
-          title={`${title} · ${mk("manageLists")}`}
           aria-label={`${title} · ${mk("manageLists")}`}
+          aria-haspopup="menu"
+          aria-expanded={listOpen}
           data-tauri-no-drag
-          onClick={onManageLists}
+          onClick={() => setListOpen((open) => !open)}
         >
           {title} <span aria-hidden>▾</span>
         </button>
@@ -134,5 +150,21 @@ export function HeaderBar({
         </button>
       </div>
     </header>
+    {listOpen ? (
+      <ListPopover
+        locale={locale}
+        anchorRef={listButtonRef}
+        lists={lists}
+        currentId={currentListId}
+        onClose={() => setListOpen(false)}
+        onSelect={(id) => {
+          setListOpen(false);
+          onSelectList(id);
+        }}
+        onDeleteEmpty={onDeleteEmptyList}
+        onDeleteWithTodos={onDeleteListWithTodos}
+      />
+    ) : null}
+    </>
   );
 }

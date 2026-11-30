@@ -86,6 +86,8 @@ export function WidgetShell() {
   const [lists, setLists] = useState<TodoListInfo[]>([]);
   const [listAction, setListAction] = useState<ListAction | null>(null);
   const [moveTodoId, setMoveTodoId] = useState<string | null>(null);
+  const [pendingDeleteListId, setPendingDeleteListId] = useState<string | null>(null);
+  const [transferListId, setTransferListId] = useState<string | null>(null);
 
   // 周日历选中日期（null 表示不筛选）
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
@@ -270,6 +272,22 @@ export function WidgetShell() {
     }
   }, []);
 
+  const handleSelectList = useCallback((id: string) => {
+    void invoke("show_todo_list", { listId: id }).catch((e) => {
+      if (isTauri()) useTodoStore.setState({ lastError: String(e) });
+    });
+  }, []);
+
+  const handleConfirmDeleteEmpty = useCallback(async () => {
+    if (!pendingDeleteListId) return;
+    try {
+      await invoke("delete_todo_list", { sourceId: pendingDeleteListId, targetId: null });
+    } catch (e) {
+      if (isTauri()) useTodoStore.setState({ lastError: String(e) });
+    }
+    setPendingDeleteListId(null);
+  }, [pendingDeleteListId]);
+
   // 添加待办时，若当前选中了日期则自动附上截止时间（当天 23:59:59）
   const handleAddWithDate = useCallback(() => {
     handleAdd(selectedDate !== null ? endOfDay(selectedDate) : undefined);
@@ -380,13 +398,20 @@ export function WidgetShell() {
         <HeaderBar
           locale={locale}
           title={listTitle}
+          lists={lists}
+          currentListId={listId}
           alwaysOnTop={alwaysOnTop}
           locked={locked}
           onToggleAlwaysOnTop={() => setAlwaysOnTop(!alwaysOnTop)}
           onToggleLock={() => setLocked(!locked)}
           onOpenAbout={() => setShowAbout(true)}
           onOpenSettings={() => setShowSettings(true)}
-          onManageLists={() => setListAction("manage")}
+          onSelectList={handleSelectList}
+          onDeleteEmptyList={setPendingDeleteListId}
+          onDeleteListWithTodos={(id) => {
+            setTransferListId(id);
+            setListAction("delete-transfer");
+          }}
           onHide={handleHide}
         />
 
@@ -548,14 +573,17 @@ export function WidgetShell() {
       <>
       {listAction ? (
         <ListDialog
-          key={listAction}
+          key={`${listAction}-${transferListId ?? moveTodoId ?? listId}`}
           action={listAction}
           locale={locale}
           list={currentList}
           lists={lists}
           todoId={moveTodoId}
-          onAction={setListAction}
-          onClose={() => setListAction(null)}
+          initialSourceId={transferListId ?? undefined}
+          onClose={() => {
+            setListAction(null);
+            setTransferListId(null);
+          }}
         />
       ) : null}
       <DatePicker
@@ -602,6 +630,16 @@ export function WidgetShell() {
         cancelLabel={t(locale, "cancel")}
         onCancel={() => setConfirmDeleteId(null)}
         onConfirm={handleDeleteOne}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteListId !== null}
+        title={t(locale, "deleteList")}
+        message={t(locale, "deleteEmptyList")}
+        confirmLabel={t(locale, "deleteList")}
+        cancelLabel={t(locale, "cancel")}
+        onCancel={() => setPendingDeleteListId(null)}
+        onConfirm={() => void handleConfirmDeleteEmpty()}
       />
       </>
       ) : null}

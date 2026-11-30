@@ -7,8 +7,7 @@ use rusqlite::Connection;
 use tauri::{
     image::Image,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalRect, RunEvent, Runtime,
-    WebviewUrl, WebviewWindowBuilder,
+    AppHandle, LogicalPosition, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder,
 };
 #[cfg(target_os = "macos")]
 use tauri::{ActivationPolicy, TitleBarStyle};
@@ -927,37 +926,6 @@ fn ensure_window_on_screen<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     }
 }
 
-fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(w) = app.get_webview_window("main") {
-        // 先修正可能的离屏坐标，再显示/聚焦，确保窗口一定出现在可见区域
-        ensure_window_on_screen(&w);
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
-}
-
-fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(w) = app.get_webview_window("main") {
-        if let Ok(visible) = w.is_visible() {
-            if visible {
-                // 隐藏前保存窗口状态（位置 + 大小；专注模式不写 SIZE）
-                let flags = if read_focus_mode(app) {
-                    StateFlags::POSITION
-                } else {
-                    window_persist_flags()
-                };
-                let _ = app.save_window_state(flags);
-                let _ = w.hide();
-            } else {
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
-        }
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -974,6 +942,7 @@ pub fn run() {
             widget_windows::take_list_dialog_request,
             widget_windows::update_tray_locale,
             widget_windows::create_todo_list,
+            widget_windows::show_todo_list,
             widget_windows::rename_todo_list,
             widget_windows::delete_todo_list,
             widget_windows::move_todo,
