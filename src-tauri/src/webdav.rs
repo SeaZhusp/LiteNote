@@ -1,13 +1,12 @@
 //! WebDAV 同步模块
 //!
 //! 设计：
-//! - 双向同步：本地 todos 表与远端单文件 `litenote.json` 按条目 `update_time` 合并
-//!   （last-write-wins），避免多设备互相覆盖丢数据
+//! - 双向同步：清单、待办和删除记录以时间戳合并，写入独立的 v2 文件
 //! - 提供「手动恢复」：拉取远端 JSON 覆盖本地（由前端在用户确认后调用）
 //! - 坚果云等兼容 WebDAV 的网盘均可使用
 //! - 密码使用 aes-gcm 随机 nonce 加密后存入 settings 表（非明文）
 
-use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use aes_gcm::{
@@ -15,13 +14,13 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use rusqlite::Connection;
+use reqwest::{blocking::{Client, Response}, header::{self, HeaderValue}, StatusCode};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::{
-    litenote_db_path, now_ms, read_setting_bool, read_setting_bool_app, read_setting_string,
-    read_setting_string_app, SETTINGS_UPDATED_EVENT,
+    lists, litenote_db_path, now_ms, open_db, read_setting_bool, read_setting_bool_app, read_setting_string,
+    read_setting_string_app, widget_windows, SETTINGS_UPDATED_EVENT,
 };
 
 /// 远端文件名（存于用户配置的 remotePath 目录下，默认 /LiteNote/litenote.json）
@@ -35,41 +34,9 @@ const ENC_KEY_SALT: &[u8] = b"litenote-webdav-salt";
 /// AES-GCM nonce 长度必须为 12 字节
 const ENC_NONCE_LEN: usize = 12;
 
-// ──────────────── 同步数据模型 ────────────────
+mod data;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct TodoItemSync {
-    id: String,
-    text: String,
-    completed: bool,
-    #[serde(default)]
-    pinned: bool,
-    #[serde(default)]
-    color_id: Option<String>,
-    #[serde(default)]
-    due_date: i64,
-    #[serde(default)]
-    reminded: bool,
-    #[serde(default)]
-    is_recurring: bool,
-    #[serde(default)]
-    recurrence_type: String,
-    #[serde(default)]
-    recurrence_config: String,
-    #[serde(default)]
-    update_time: i64,
-    #[serde(default)]
-    create_time: i64,
-    #[serde(default)]
-    completed_time: i64,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct SyncFile {
-    version: u32,
-    updated_at: i64,
-    todos: Vec<TodoItemSync>,
-}
+static SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct WebdavStatus {
@@ -127,19 +94,6 @@ fn decrypt_secret(cipher_b64: &str) -> Result<String, String> {
 }
 
 // ──────────────── settings 读写 ────────────────
-
-/// 统一打开数据库连接并启用 WAL 模式，降低与前端 tauri-plugin-sql 并发写时的锁竞争。
-fn open_db(path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open(path).map_err(|e| format!("打开 DB 失败: {e}"))?;
-    let _ = conn.execute("PRAGMA journal_mode=WAL", []);
-    let _ = conn.execute("PRAGMA busy_timeout=5000", []);
-    // 关键：前端 tauri-plugin-sql 与 Rust 端各自持有独立连接，彼此的写（如删除待办）
-    // 先落在各自的 WAL 文件中，尚未合并进主库。若此处新开的连接直接读，会读到删除前的
-    // 旧快照，导致「立即同步」把云端覆盖成「含已删待办」的过期数据，进而 5 分钟双向
-    // 同步又把旧待办复活弹窗。打开即做一次 WAL checkpoint，确保读到最新已提交数据。
-    let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", []);
-    Ok(conn)
-}
 
 fn write_setting_string<R: Runtime>(app: &AppHandle<R>, key: &str, value: &str) -> Result<(), String> {
     let db_path = litenote_db_path(app).ok_or_else(|| "无法获取数据库路径".to_string())?;
@@ -210,102 +164,6 @@ fn basic_auth_header(user: &str, pass: &str) -> Result<reqwest::header::HeaderVa
     reqwest::header::HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| format!("认证头构造失败: {e}"))
 }
 
-// ──────────────── 本地数据读取 / 写入 ────────────────
-
-fn read_local_todos<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<TodoItemSync>, String> {
-    let db_path = litenote_db_path(app).ok_or_else(|| "无法获取数据库路径".to_string())?;
-    if !db_path.exists() {
-        return Ok(Vec::new());
-    }
-    let conn = open_db(&db_path)?;
-    let has_table = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='todos' LIMIT 1",
-            [],
-            |_| Ok(()),
-        )
-        .is_ok();
-    if !has_table {
-        return Ok(Vec::new());
-    }
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, text, completed, pinned, color_id, due_date, reminded, \
-             is_recurring, recurrence_type, recurrence_config, update_time, create_time, completed_time \
-             FROM todos",
-        )
-        .map_err(|e| format!("查询待办失败: {e}"))?;
-
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(TodoItemSync {
-                id: row.get(0)?,
-                text: row.get(1)?,
-                completed: row.get(2)?,
-                pinned: row.get(3)?,
-                color_id: row.get(4)?,
-                due_date: row.get(5)?,
-                reminded: row.get(6)?,
-                is_recurring: row.get(7)?,
-                recurrence_type: row.get(8)?,
-                recurrence_config: row.get(9)?,
-                update_time: row.get(10)?,
-                create_time: row.get(11)?,
-                completed_time: row.get(12)?,
-            })
-        })
-        .map_err(|e| format!("读取待办失败: {e}"))?;
-
-    let todos: Vec<TodoItemSync> = rows.filter_map(|r| r.ok()).collect();
-    Ok(todos)
-}
-
-/// 用远端数据覆盖本地（手动恢复）
-fn overwrite_local_todos<R: Runtime>(app: &AppHandle<R>, sync: &SyncFile) -> Result<(), String> {
-    let db_path = litenote_db_path(app).ok_or_else(|| "无法获取数据库路径".to_string())?;
-    let conn = open_db(&db_path)?;
-
-    // 清空并重新插入
-    conn.execute("DELETE FROM todos", [])
-        .map_err(|e| format!("清空本地数据失败: {e}"))?;
-
-    for item in &sync.todos {
-        conn.execute(
-            "INSERT INTO todos \
-             (id, text, completed, pinned, color_id, due_date, reminded, is_recurring, recurrence_type, recurrence_config, update_time, create_time, completed_time) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
-             ON CONFLICT(id) DO UPDATE SET \
-             text=excluded.text, completed=excluded.completed, pinned=excluded.pinned, \
-             color_id=excluded.color_id, due_date=excluded.due_date, reminded=excluded.reminded, \
-             is_recurring=excluded.is_recurring, recurrence_type=excluded.recurrence_type, \
-             recurrence_config=excluded.recurrence_config, update_time=excluded.update_time, \
-             create_time=excluded.create_time, completed_time=excluded.completed_time",
-            rusqlite::params![
-                item.id,
-                item.text,
-                item.completed,
-                item.pinned,
-                item.color_id,
-                item.due_date,
-                item.reminded,
-                item.is_recurring,
-                item.recurrence_type,
-                item.recurrence_config,
-                item.update_time,
-                item.create_time,
-                item.completed_time,
-            ],
-        )
-        .map_err(|e| format!("写入待办失败: {e}"))?;
-    }
-
-    Ok(())
-}
-
-// ──────────────── 核心同步逻辑 ────────────────
-
-/// 可选的配置覆盖（来自当前输入框的临时值，优先于已保存配置）
 struct ConfigOverride {
     url: Option<String>,
     user: Option<String>,
@@ -345,183 +203,109 @@ fn get_config<R: Runtime>(
     Ok((url, user, pass, remote_path, enabled))
 }
 
-/// 本地与远端逐条合并（last-write-wins：以 update_time 较大者为准）。
-///
-/// 重要语义：本项目删除为硬删除，且「本机删除 = 本地权威」。`merge_todos` 仅用于后台 5 分钟
-/// 双向同步，因此当某 id 在本地已不存在（即用户已删除）时，**不从远端接纳该待办**，避免
-/// 云端残留的历史数据被反复复活（复活后又会触发过期提醒弹窗）。
-///
-/// - 本地存在的条目：按 update_time 较大者为准（多设备互相覆盖丢数据的防护）。
-/// - 本地不存在的远端条目（已删除）：丢弃。若用户确实需要「从云端恢复整份数据」，请使用
-///   手动的 `download_from_webdav`（走 overwrite_local_todos，不经过本合并逻辑）。
-fn merge_todos(local: Vec<TodoItemSync>, remote: Vec<TodoItemSync>) -> Vec<TodoItemSync> {
-    let mut map: std::collections::HashMap<String, TodoItemSync> = std::collections::HashMap::new();
-    for t in local {
-        map.insert(t.id.clone(), t);
+fn v2_path(path: &str) -> String {
+    match path.strip_suffix(".json") {
+        Some(stem) => format!("{stem}.v2.json"),
+        None => format!("{path}.v2.json"),
     }
-    for r in remote {
-        match map.get(&r.id) {
-            // 本地仍存在的条目：last-write-wins
-            Some(l) if l.update_time >= r.update_time => { /* 本地更新更新，保留本地 */ }
-            Some(_) => {
-                map.insert(r.id.clone(), r);
-            }
-            // 本地已删除（id 不存在）：丢弃远端残留，不同步回来
-            None => { /* 本地已删除，保持权威，不接纳远端 */ }
-        }
-    }
-    let mut merged: Vec<TodoItemSync> = map.into_values().collect();
-    merged.sort_by(|a, b| a.update_time.cmp(&b.update_time));
-    merged
 }
 
-/// 立即同步：本地强制覆盖云端（单向上传，本地 → 云端）。
-/// - 不拉取远端、不参与合并，直接把本地全量数据 PUT 覆盖云端文件。
-/// - 适合「以本机为准」的场景：本机改动只需推送到云端，云端若存在旧数据将被覆盖。
-fn upload_to_webdav<R: Runtime>(app: &AppHandle<R>, ov: Option<&ConfigOverride>) -> Result<(), String> {
-    let (url, user, pass, remote_path, _enabled) = get_config(app, ov)?;
-
-    let client = build_client()?;
-    let auth = basic_auth_header(&user, &pass)?;
-    let full = normalize_remote_url(&url, &remote_path);
-
-    let local = read_local_todos(app)?;
-
-    // 上传本地全量数据，直接覆盖云端
-    ensure_remote_dir(&client, &url, &auth, &remote_path)?;
-    let body = serde_json::to_string(&SyncFile {
-        version: 1,
-        updated_at: now_ms(),
-        todos: local,
-    })
-    .map_err(|e| format!("序列化失败: {e}"))?;
-
-    eprintln!("[webdav] upload: PUT {} (本地强制覆盖云端)", full);
-    let resp = client
-        .put(&full)
-        .header(reqwest::header::AUTHORIZATION, auth.clone())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .map_err(|e| format!("上传请求失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        eprintln!("[webdav] upload: 失败状态码 {}", resp.status());
-        return Err(format!("上传失败，服务器返回 {} {}", resp.status(), resp.status()));
-    }
-    eprintln!("[webdav] upload: 成功");
-
-    set_last_sync(app, now_ms())?;
-    Ok(())
+struct Remote {
+    client: Client,
+    auth: HeaderValue,
+    base: String,
+    legacy_path: String,
 }
 
-/// 双向同步：合并本地与远端，结果同时写回本地并上传云端。
-/// - 远端文件不存在（404）时，直接把本地上传。
-/// - 已存在时，逐条按 update_time 合并，避免多设备互相覆盖丢数据。
-/// - 用于后台定时同步，保证多设备数据互通。
-fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>, ov: Option<&ConfigOverride>) -> Result<(), String> {
-    let (url, user, pass, remote_path, _enabled) = get_config(app, ov)?;
+impl Remote {
+    fn new<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>) -> Result<Self, String> {
+        let (base, user, pass, legacy_path, _) = get_config(app, config)?;
+        Ok(Self { client: build_client()?, auth: basic_auth_header(&user, &pass)?, base, legacy_path })
+    }
 
-    let client = build_client()?;
-    let auth = basic_auth_header(&user, &pass)?;
-    let full = normalize_remote_url(&url, &remote_path);
+    fn get(&self, path: &str) -> Result<Option<Response>, String> {
+        let response = self.client.get(normalize_remote_url(&self.base, path))
+            .header(header::AUTHORIZATION, self.auth.clone()).send()
+            .map_err(|e| format!("下载请求失败: {e}"))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("下载失败，服务器返回 {}", response.status()));
+        }
+        Ok(Some(response))
+    }
 
-    let local = read_local_todos(app)?;
+    fn put(
+        &self,
+        path: &str,
+        snapshot: &data::Snapshot,
+        condition: Option<(header::HeaderName, HeaderValue)>,
+    ) -> Result<(), String> {
+        ensure_remote_dir(&self.client, &self.base, &self.auth, path)?;
+        let mut request = self.client.put(normalize_remote_url(&self.base, path))
+            .header(header::AUTHORIZATION, self.auth.clone()).json(snapshot);
+        if let Some((name, value)) = condition {
+            request = request.header(name, value);
+        }
+        let response = request.send().map_err(|e| format!("上传请求失败: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("上传失败，服务器返回 {}", response.status()));
+        }
+        Ok(())
+    }
+}
 
-    // 尝试拉取远端
-    let remote_todos = match client
-        .get(&full)
-        .header(reqwest::header::AUTHORIZATION, auth.clone())
-        .send()
-    {
-        Ok(resp) if resp.status().is_success() => {
-            let body = resp.text().map_err(|e| format!("读取响应失败: {e}"))?;
-            match serde_json::from_str::<SyncFile>(&body) {
-                Ok(sf) => {
-                    eprintln!("[webdav] sync: 拉取远端 {} 条", sf.todos.len());
-                    sf.todos
-                }
-                Err(e) => {
-                    eprintln!("[webdav] sync: 远端数据解析失败，视为空: {e}");
-                    Vec::new()
-                }
-            }
+fn read_remote(response: Response, version: u32) -> Result<data::Snapshot, String> {
+    let body = response.text().map_err(|e| format!("读取响应失败: {e}"))?;
+    data::Snapshot::parse(&body, version)
+}
+
+fn upload_to_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>) -> Result<(), String> {
+    let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
+    let remote = Remote::new(app, config)?;
+    let (snapshot, _, _) = data::merge(&mut lists::db(app)?, None).map_err(lists::db_error)?;
+    remote.put(&v2_path(&remote.legacy_path), &snapshot, None)?;
+    set_last_sync(app, now_ms())
+}
+
+fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
+    let remote = Remote::new(app, None)?;
+    let path = v2_path(&remote.legacy_path);
+    let (download, condition) = match remote.get(&path)? {
+        Some(response) => {
+            let etag = response.headers().get(header::ETAG).cloned();
+            let condition = etag.filter(|value| !value.as_bytes().starts_with(b"W/"))
+                .map(|value| (header::IF_MATCH, value));
+            (Some(read_remote(response, data::VERSION)?), condition)
         }
-        Ok(resp) if resp.status().as_u16() == 404 => {
-            eprintln!("[webdav] sync: 远端文件不存在，将直接上传本地");
-            Vec::new()
-        }
-        Ok(resp) => {
-            return Err(format!(
-                "下载失败，服务器返回 {} {}",
-                resp.status(),
-                resp.status()
-            ));
-        }
-        Err(e) => return Err(format!("下载请求失败: {e}")),
+        None => (None, Some((header::IF_NONE_MATCH, HeaderValue::from_static("*")))),
     };
-
-    let merged = merge_todos(local, remote_todos);
-
-    // 写回本地（合并结果）
-    overwrite_local_todos(app, &SyncFile {
-        version: 1,
-        updated_at: now_ms(),
-        todos: merged.clone(),
-    })?;
-
-    // 上传合并结果到云端
-    ensure_remote_dir(&client, &url, &auth, &remote_path)?;
-    let body = serde_json::to_string(&SyncFile {
-        version: 1,
-        updated_at: now_ms(),
-        todos: merged,
-    })
-    .map_err(|e| format!("序列化失败: {e}"))?;
-
-    eprintln!("[webdav] sync: PUT {}", full);
-    let resp = client
-        .put(&full)
-        .header(reqwest::header::AUTHORIZATION, auth.clone())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .map_err(|e| format!("上传请求失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        eprintln!("[webdav] sync: 失败状态码 {}", resp.status());
-        return Err(format!("上传失败，服务器返回 {} {}", resp.status(), resp.status()));
+    let (snapshot, lists_changed, todos_changed) =
+        data::merge(&mut lists::db(app)?, download.as_ref()).map_err(lists::db_error)?;
+    if lists_changed {
+        widget_windows::schedule_list_refresh(app);
     }
-    eprintln!("[webdav] sync: 成功");
-
-    set_last_sync(app, now_ms())?;
-    Ok(())
+    if todos_changed {
+        lists::notify_todos(app, None);
+    }
+    remote.put(&path, &snapshot, condition)?;
+    set_last_sync(app, now_ms())
 }
 
-/// 从 WebDAV 下载并覆盖本地（手动恢复，危险操作，仅在用户确认后调用）
-fn download_from_webdav<R: Runtime>(app: &AppHandle<R>, ov: Option<&ConfigOverride>) -> Result<(), String> {
-    let (url, user, pass, remote_path, _enabled) = get_config(app, ov)?;
-
-    let client = build_client()?;
-    let auth = basic_auth_header(&user, &pass)?;
-    let full = normalize_remote_url(&url, &remote_path);
-
-    let resp = client
-        .get(&full)
-        .header(reqwest::header::AUTHORIZATION, auth.clone())
-        .send()
-        .map_err(|e| format!("下载请求失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("下载失败，服务器返回 {} {}", resp.status(), resp.status()));
-    }
-
-    let body = resp.text().map_err(|e| format!("读取响应失败: {e}"))?;
-    let sync_file: SyncFile = serde_json::from_str(&body).map_err(|e| format!("解析远端数据失败: {e}"))?;
-
-    overwrite_local_todos(app, &sync_file)?;
-    set_last_sync(app, now_ms())?;
-    Ok(())
+fn download_from_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>, legacy: bool) -> Result<(), String> {
+    let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
+    let remote = Remote::new(app, config)?;
+    let current = if legacy { None } else { remote.get(&v2_path(&remote.legacy_path))? };
+    let snapshot = match current {
+        Some(response) => read_remote(response, data::VERSION)?,
+        None => read_remote(remote.get(&remote.legacy_path)?.ok_or("找不到云端备份")?, 1)?,
+    };
+    data::restore(&mut lists::db(app)?, snapshot).map_err(lists::db_error)?;
+    widget_windows::schedule_list_refresh(app);
+    lists::notify_todos(app, None);
+    set_last_sync(app, now_ms())
 }
 
 fn set_last_sync<R: Runtime>(app: &AppHandle<R>, ts: i64) -> Result<(), String> {
@@ -539,7 +323,7 @@ fn sync_tick<R: Runtime>(app: &AppHandle<R>) {
     if !read_setting_bool_app(app, "webdavEnabled", false) {
         return;
     }
-    if let Err(e) = sync_to_webdav(app, None) {
+    if let Err(e) = sync_to_webdav(app) {
         eprintln!("[LiteNote] WebDAV 后台同步失败: {e}");
     }
     // set_last_sync 由 sync_to_webdav 内部在成功时调用
@@ -573,6 +357,7 @@ pub fn start_webdav_sync_poll<R: Runtime>(app: &AppHandle<R>) {
 // ──────────────── Tauri Commands ────────────────
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebdavConfigPayload {
     pub enabled: Option<bool>,
     pub url: Option<String>,
@@ -650,6 +435,7 @@ pub async fn webdav_get_config(app: AppHandle) -> Result<serde_json::Value, Stri
 
 /// 测试连接请求参数（使用当前输入框的临时值，不依赖已保存配置）
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebdavTestPayload {
     pub url: String,
     pub user: String,
@@ -717,22 +503,16 @@ pub async fn webdav_sync_now(app: AppHandle, payload: Option<WebdavTestPayload>)
 
 /// 从云端恢复（下载覆盖本地，危险操作）。可传入当前输入框的临时配置覆盖已保存配置。
 #[tauri::command]
-pub async fn webdav_restore(app: AppHandle, payload: Option<WebdavTestPayload>) -> Result<String, String> {
+pub async fn webdav_restore(app: AppHandle, payload: Option<WebdavTestPayload>, legacy: Option<bool>) -> Result<String, String> {
     let ov = payload.map(|p| ConfigOverride {
         url: Some(p.url),
         user: Some(p.user),
         pass: Some(p.pass),
         remote_path: p.remote_path,
     });
-    tauri::async_runtime::spawn_blocking(move || match download_from_webdav(&app, ov.as_ref()) {
-        Ok(_) => {
-            let _ = set_last_sync(&app, now_ms());
-            Ok("已从云端恢复".into())
-        }
-        Err(e) => {
-            let _ = set_last_sync(&app, now_ms());
-            Err(e)
-        }
+    tauri::async_runtime::spawn_blocking(move || {
+        download_from_webdav(&app, ov.as_ref(), legacy.unwrap_or(false))?;
+        Ok("已从云端恢复".into())
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?

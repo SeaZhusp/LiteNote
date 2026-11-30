@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { emit } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -73,8 +72,6 @@ export function ReminderWindow() {
         action,
         delayMinutes: delayMinutes ?? null,
       });
-      // 通知其他窗口（主窗口）重新从 DB 加载 todo 数据
-      emit("litenote-todos-updated", { ts: Date.now() }).catch(() => {});
       setTimeout(() => {
         getCurrentWindow().close().catch(() => {});
       }, 200);

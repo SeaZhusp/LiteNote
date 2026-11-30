@@ -1,4 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
+import { isTauri } from "@tauri-apps/api/core";
+import { currentListId } from "@/lib/lists";
 import { create } from "zustand";
 import type { TodoItem, RecurrenceType } from "@/types/todo";
 import {
@@ -79,6 +81,8 @@ function dbWrite(
 
 // ──────────────── Store ────────────────
 
+let reloadSequence = 0;
+
 export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
   (set, get) => ({
     todos: [],
@@ -89,15 +93,12 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
     clearSuccess: () => set({ lastSuccess: null }),
     setSuccess: (msg) => set({ lastSuccess: msg }),
 
-    init: async () => {
-      const todos = await loadTodos();
-      set({ todos });
-    },
+    init: () => get().reloadFromDb(),
 
     reloadFromDb: async () => {
+      const sequence = ++reloadSequence;
       const todos = await loadTodos();
-      set({ todos });
-      console.log("[LiteNote] Todos 已从数据库重新加载");
+      if (sequence === reloadSequence) set({ todos });
     },
 
     // ── Todo 操作（乐观更新：同步改 state，异步写 DB） ──
@@ -144,7 +145,7 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
       const item = get().todos.find((x) => x.id === id);
       if (!item) return;
 
-      // 原样保存文本，不做自然语言日期解析
+      // 保留编辑时的显示顺序，数据库写入时会刷新同步用的时间戳
       set((s) => ({
         todos: s.todos.map((x) => (x.id === id ? item : x)),
       }));
@@ -500,31 +501,18 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
 
 const TODOS_EVENT = "litenote-todos-updated";
 
-let _todosSyncInitDone = false;
-
-/**
- * 注册跨窗口待办同步监听。
- * 当其他窗口（如提醒弹窗）修改了 DB 中的 todo 数据后，
- * 会通过 Tauri 事件通知本窗口重新从数据库加载。
- */
 export function initTodosSync(): () => void {
-  if (_todosSyncInitDone) return () => {};
-  _todosSyncInitDone = true;
-
-  let unlisten: (() => void) | null = null;
-
-  listen<{ ts: number; source?: string }>(TODOS_EVENT, async (event) => {
-    // 跳过自身发出的消息
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    if (event.payload.source === getCurrentWindow().label) return;
-
-    console.log("[LiteNote] 收到待办更新事件，重新加载数据");
-    await useTodoStore.getState().reloadFromDb();
-  }).then((fn) => {
-    unlisten = fn;
-  });
-
-  return () => {
-    if (unlisten) unlisten();
-  };
+  if (!isTauri()) return () => {};
+  let disposed = false;
+  let unlisten: (() => void) | undefined;
+  listen<{ listIds?: string[] | null }>(TODOS_EVENT, (event) => {
+    const listIds = event.payload.listIds;
+    if (!disposed && (!listIds || listIds.includes(currentListId()))) {
+      void useTodoStore.getState().reloadFromDb().catch(console.error);
+    }
+  }).then((stop) => {
+    if (disposed) stop();
+    else unlisten = stop;
+  }).catch(console.error);
+  return () => { disposed = true; unlisten?.(); };
 }

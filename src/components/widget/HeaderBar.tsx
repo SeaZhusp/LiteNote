@@ -1,5 +1,3 @@
-import { useEffect, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
 import type { Locale } from "@/i18n";
 import type { MessageKey } from "@/i18n/messages";
 import { t } from "@/i18n";
@@ -7,12 +5,14 @@ import { Icon } from "@/components/Icon";
 
 interface HeaderBarProps {
   locale: Locale;
+  title: string;
   alwaysOnTop: boolean;
   locked: boolean;
   onToggleAlwaysOnTop: () => void;
   onToggleLock: () => void;
   onOpenSettings: () => void;
   onOpenAbout: () => void;
+  onManageLists: () => void;
   onHide: () => void;
 }
 
@@ -22,23 +22,17 @@ const iconStyle = { color: "var(--ln-theme-text)" } as React.CSSProperties;
 
 export function HeaderBar({
   locale,
+  title,
   alwaysOnTop,
   locked,
   onToggleAlwaysOnTop,
   onToggleLock,
   onOpenSettings,
   onOpenAbout,
+  onManageLists,
   onHide,
 }: HeaderBarProps) {
   const mk = (key: MessageKey) => t(locale, key);
-  const [version, setVersion] = useState("");
-
-  useEffect(() => {
-    getVersion()
-      .then((v) => setVersion(`v${v}`))
-      .catch(() => setVersion(""));
-  }, []);
-
   return (
     <header
       className={`flex h-11 shrink-0 select-none items-center px-1 ${locked ? "cursor-default" : "cursor-grab active:cursor-grabbing"}`}
@@ -49,12 +43,17 @@ export function HeaderBar({
         className="flex min-h-0 min-w-0 flex-1 items-center gap-1.5 self-stretch pl-2 pr-2"
         data-tauri-drag-region={locked ? undefined : true}
       >
-        <span className="truncate text-sm font-semibold leading-none" style={{ color: "var(--ln-theme-text)" }}>
-          {mk("appName")}
-        </span>
-        {version ? (
-          <span className="shrink-0 text-xs leading-none" style={{ color: "var(--ln-theme-text-muted)" }}>{version}</span>
-        ) : null}
+        <button
+          type="button"
+          className="min-w-0 truncate rounded px-1 py-1.5 text-left text-sm font-semibold hover:bg-white/20"
+          style={iconStyle}
+          title={`${title} · ${mk("manageLists")}`}
+          aria-label={`${title} · ${mk("manageLists")}`}
+          data-tauri-no-drag
+          onClick={onManageLists}
+        >
+          {title} <span aria-hidden>▾</span>
+        </button>
       </div>
       <div
         className="flex cursor-default items-center gap-0.5 pr-1"
@@ -128,9 +127,9 @@ export function HeaderBar({
             </svg>
           )}
         </button>
-        <button type="button" className={iconBtn} style={iconStyle} title={mk("hideWindow")} onClick={onHide}>
+        <button type="button" className={iconBtn} style={iconStyle} title={mk("hideWindow")} aria-label={mk("hideWindow")} onClick={onHide}>
           <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden>
-            <path d="M6 12h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            <path d="m7 7 10 10M17 7 7 17" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
           </svg>
         </button>
       </div>
