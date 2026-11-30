@@ -39,9 +39,11 @@ Many to-do and note-taking tools are feature-packed and heavy — not ideal for 
 
 - **Desktop Widget Experience** — Frosted glass transparency, adjustable opacity, always-on-top, minimize to system tray
 
+- **Multiple Desktop Lists** — Create, open, or delete named lists from the tray’s **Manage lists** submenu. A check mark indicates a visible window. Manage each list from its title or move tasks between lists from the context menu. LiteNote restores visible windows and their positions on restart
+
 - **Multiple Themes** — Choose from Glass, Dark, or Light themes; switch instantly with live preview
 
-- **Global Hotkey** — `Ctrl+Shift+L` (`⌘+Shift+L` on macOS) to toggle the main window
+- **Global Hotkey** — `Ctrl+Shift+L` (`⌘+Shift+L` on macOS) to show or hide your desktop list windows
 
 - **Inline Settings & About** — All configuration (appearance, theme, language, startup) in a modal dialog; no separate windows
 

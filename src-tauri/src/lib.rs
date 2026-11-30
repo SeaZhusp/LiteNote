@@ -6,18 +6,19 @@ use chrono::{Datelike, TimeDelta, Timelike, Months, NaiveDate, DateTime};
 use rusqlite::Connection;
 use tauri::{
     image::Image,
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, LogicalPosition, Manager, PhysicalPosition, PhysicalRect, Runtime,
+    AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalRect, RunEvent, Runtime,
     WebviewUrl, WebviewWindowBuilder,
 };
 #[cfg(target_os = "macos")]
-use tauri::{ActivationPolicy, RunEvent, TitleBarStyle};
+use tauri::{ActivationPolicy, TitleBarStyle};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
-use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+use tauri_plugin_window_state::StateFlags;
 
+mod lists;
 mod webdav;
+mod widget_windows;
 
 /// 背景提醒轮询间隔
 const REMINDER_POLL_INTERVAL_SECS: u64 = 30;
@@ -131,7 +132,7 @@ fn monthly_next(dt: chrono::NaiveDateTime, interval: i64, days: &[i64]) -> Optio
 
 
 /// 检查并自动推进循环待办（过期时间滚动到下一轮）
-fn advance_recurring_todos(conn: &Connection, now_ms: i64) {
+fn advance_recurring_todos(conn: &Connection, now_ms: i64) -> bool {
     // 先用块作用域收集结果以释放 conn 借用
     let rows: Vec<(String, i64, String, String)> = {
         let mut stmt = match conn.prepare(
@@ -140,7 +141,7 @@ fn advance_recurring_todos(conn: &Connection, now_ms: i64) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[LiteNote] 循环推进查询失败: {e}");
-                return;
+                return false;
             }
         };
 
@@ -155,28 +156,28 @@ fn advance_recurring_todos(conn: &Connection, now_ms: i64) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("[LiteNote] 循环推进查询失败: {e}");
-                return;
+                return false;
             }
         };
 
         mapped.filter_map(|r| r.ok()).collect()
     }; // stmt 在此释放，conn 借用结束
 
+    let mut changed = false;
     for (id, due_date, rec_type, rec_config) in &rows {
         if let Some(next_due) = compute_next_due(*due_date, rec_type, rec_config) {
-            if let Err(e) = conn.execute(
-                "UPDATE todos SET due_date = ?2, reminded = 0, update_time = ?3 WHERE id = ?1",
-                rusqlite::params![id, next_due, now_ms],
+            match conn.execute(
+                "UPDATE todos SET due_date = ?2, reminded = 0, update_time = MAX(?3,update_time+1)
+                 WHERE id = ?1 AND due_date = ?4 AND is_recurring = 1
+                   AND recurrence_type = ?5 AND recurrence_config = ?6",
+                rusqlite::params![id, next_due, now_ms, due_date, rec_type, rec_config],
             ) {
-                eprintln!("[LiteNote] 循环推进更新失败 (id={}): {e}", id);
-            } else {
-                println!(
-                    "[LiteNote] 循环待办 {} 自动推进: {} -> {}",
-                    id, due_date, next_due
-                );
+                Ok(count) => changed |= count > 0,
+                Err(e) => eprintln!("[LiteNote] 循环推进更新失败 (id={id}): {e}"),
             }
         }
     }
+    changed
 }
 
 /// 与前端 `tauri-plugin-sql` 一致：数据库位于 app_config_dir/litenote.db
@@ -367,8 +368,7 @@ fn read_remind_advance_min(conn: &Connection) -> i64 {
 /// 及 webdav 模块并发访问同一文件时的锁竞争。
 pub(crate) fn open_db(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| format!("打开 DB 失败: {e}"))?;
-    let _ = conn.execute("PRAGMA journal_mode=WAL", []);
-    let _ = conn.execute("PRAGMA busy_timeout=5000", []);
+    conn.busy_timeout(Duration::from_secs(5)).map_err(|e| format!("设置 DB 超时失败: {e}"))?;
     Ok(conn)
 }
 
@@ -410,126 +410,6 @@ pub(crate) fn read_setting_bool(conn: &Connection, key: &str, default: bool) -> 
     .ok()
     .and_then(|v| serde_json::from_str::<bool>(&v).ok())
     .unwrap_or(default)
-}
-
-fn write_setting_bool<R: Runtime>(app: &AppHandle<R>, key: &str, value: bool) -> Result<(), String> {
-    let db_path = litenote_db_path(app).ok_or_else(|| "无法获取数据库路径".to_string())?;
-    let conn = open_db(&db_path)?;
-    let json = if value { "true" } else { "false" };
-    conn.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        rusqlite::params![key, json],
-    )
-    .map_err(|e| format!("写入设置失败: {e}"))?;
-    Ok(())
-}
-
-fn read_focus_mode<R: Runtime>(app: &AppHandle<R>) -> bool {
-    let Some(db_path) = litenote_db_path(app) else {
-        return false;
-    };
-    if !db_path.exists() {
-        return false;
-    }
-    let Ok(conn) = Connection::open(&db_path) else {
-        return false;
-    };
-    read_setting_bool(&conn, "focusMode", false)
-}
-
-fn read_always_on_top<R: Runtime>(app: &AppHandle<R>) -> bool {
-    let Some(db_path) = litenote_db_path(app) else {
-        return false;
-    };
-    if !db_path.exists() {
-        return false;
-    }
-    let Ok(conn) = Connection::open(&db_path) else {
-        return false;
-    };
-    read_setting_bool(&conn, "alwaysOnTop", false)
-}
-
-fn build_tray_menu<R: Runtime>(
-    app: &AppHandle<R>,
-    focus_mode: bool,
-    always_on_top: bool,
-) -> tauri::Result<Menu<R>> {
-    let show_i = MenuItem::with_id(app, "tray_show", "显示窗口", true, None::<&str>)?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let focus_i = CheckMenuItem::with_id(
-        app,
-        "tray_mode_focus",
-        "专注模式",
-        true,
-        focus_mode,
-        None::<&str>,
-    )?;
-    let manage_i = CheckMenuItem::with_id(
-        app,
-        "tray_mode_manage",
-        "完整模式",
-        true,
-        !focus_mode,
-        None::<&str>,
-    )?;
-    let pin_i = CheckMenuItem::with_id(
-        app,
-        "tray_always_on_top",
-        "窗口置顶",
-        true,
-        always_on_top,
-        None::<&str>,
-    )?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_i = MenuItem::with_id(app, "tray_quit", "退出", true, None::<&str>)?;
-    Menu::with_items(
-        app,
-        &[&show_i, &sep1, &focus_i, &manage_i, &pin_i, &sep2, &quit_i],
-    )
-}
-
-fn rebuild_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let focus_mode = read_focus_mode(app);
-    let always_on_top = read_always_on_top(app);
-    let menu = build_tray_menu(app, focus_mode, always_on_top)?;
-    if let Some(tray) = app.tray_by_id("litenote-tray") {
-        tray.set_menu(Some(menu))?;
-    }
-    Ok(())
-}
-
-fn apply_focus_mode<R: Runtime>(app: &AppHandle<R>, enabled: bool) -> Result<(), String> {
-    write_setting_bool(app, "focusMode", enabled)?;
-    rebuild_tray_menu(app).map_err(|e| format!("更新托盘菜单失败: {e}"))?;
-    app.emit(
-        SETTINGS_UPDATED_EVENT,
-        serde_json::json!({ "ts": now_ms(), "source": "rust" }),
-    )
-    .map_err(|e| format!("通知前端失败: {e}"))?;
-    Ok(())
-}
-
-fn toggle_focus_mode<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    apply_focus_mode(app, !read_focus_mode(app))
-}
-
-fn apply_always_on_top<R: Runtime>(app: &AppHandle<R>, enabled: bool) -> Result<(), String> {
-    write_setting_bool(app, "alwaysOnTop", enabled)?;
-    if let Some(w) = app.get_webview_window("main") {
-        w.set_always_on_top(enabled).map_err(|e| format!("设置置顶失败: {e}"))?;
-    }
-    rebuild_tray_menu(app).map_err(|e| format!("更新托盘菜单失败: {e}"))?;
-    app.emit(
-        SETTINGS_UPDATED_EVENT,
-        serde_json::json!({ "ts": now_ms(), "source": "rust" }),
-    )
-    .map_err(|e| format!("通知前端失败: {e}"))?;
-    Ok(())
-}
-
-fn toggle_always_on_top<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    apply_always_on_top(app, !read_always_on_top(app))
 }
 
 /// 创建并展示一条独立提醒弹窗（置顶 / 不可被主窗口遮挡）
@@ -694,7 +574,9 @@ fn check_and_notify(app: &AppHandle, db_path: &std::path::Path) {
     }
 
     // 2. 循环待办自动推进
-    advance_recurring_todos(&conn, now);
+    if advance_recurring_todos(&conn, now) {
+        lists::notify_todos(app, None);
+    }
 }
 
 // ──────────────── 前端调用的 Tauri Commands ────────────────
@@ -709,13 +591,7 @@ fn reminder_action(
     action: String,
     delay_minutes: Option<i64>,
 ) -> Result<(), String> {
-    // 找到 db 路径
-    let db_path = litenote_db_path(&app).ok_or_else(|| "无法获取数据库路径".to_string())?;
-    if !db_path.exists() {
-        return Err("数据库文件不存在".into());
-    }
-
-    let conn = Connection::open(&db_path).map_err(|e| format!("打开 DB 失败: {e}"))?;
+    let conn = lists::db(&app)?;
 
     match action.as_str() {
         "snooze" => {
@@ -734,7 +610,7 @@ fn reminder_action(
                 now_ms() + delay * 60_000
             };
             conn.execute(
-                "UPDATE todos SET due_date = ?2, reminded = 0, update_time = ?3 WHERE id = ?1",
+                "UPDATE todos SET due_date = ?2, reminded = 0, update_time = MAX(?3,update_time+1) WHERE id = ?1",
                 rusqlite::params![todo_id, new_due, now_ms()],
             )
             .map_err(|e| format!("更新失败: {e}"))?;
@@ -742,7 +618,7 @@ fn reminder_action(
         "close" => {
             // 「我知道了」/× 关闭弹窗，标记本轮已提醒
             conn.execute(
-                "UPDATE todos SET reminded = 1, update_time = ?2 WHERE id = ?1",
+                "UPDATE todos SET reminded = 1, update_time = MAX(?2,update_time+1) WHERE id = ?1",
                 rusqlite::params![todo_id, now_ms()],
             )
             .map_err(|e| format!("更新失败: {e}"))?;
@@ -752,36 +628,13 @@ fn reminder_action(
         }
     }
 
+    if let Ok(list_id) = conn.query_row(
+        "SELECT list_id FROM todos WHERE id=?1", [&todo_id], |row| row.get::<_, String>(0),
+    ) {
+        lists::notify_todos(&app, Some(&[&list_id]));
+    }
     // 让前端自己 close 窗口，Rust 不动（避免 macOS 唤起主窗口）
     Ok(())
-}
-
-/// 前端隐藏窗口时调用：保存窗口状态再隐藏
-#[tauri::command]
-fn hide_main_window(app: AppHandle) -> Result<(), String> {
-    let flags = if read_focus_mode(&app) {
-        // 专注模式不写 SIZE，避免下次完整模式恢复到矮窗口
-        StateFlags::POSITION
-    } else {
-        window_persist_flags()
-    };
-    app.save_window_state(flags).map_err(|e| format!("保存窗口状态失败: {e}"))?;
-    if let Some(w) = app.get_webview_window("main") {
-        w.hide().map_err(|e| format!("隐藏窗口失败: {e}"))?;
-    }
-    Ok(())
-}
-
-/// 切换专注 / 完整模式（托盘、快捷键、前端均可调用）
-#[tauri::command]
-fn set_focus_mode(app: AppHandle, enabled: bool) -> Result<(), String> {
-    apply_focus_mode(&app, enabled)
-}
-
-/// 设置窗口置顶（托盘、快捷键、前端均可调用）
-#[tauri::command]
-fn set_always_on_top(app: AppHandle, enabled: bool) -> Result<(), String> {
-    apply_always_on_top(&app, enabled)
 }
 
 /// 重新注册全局快捷键（前端修改快捷键设置后调用）
@@ -938,7 +791,7 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
             toggle_window.as_str(),
             move |_app, _shortcut, event| {
                 if event.state == ShortcutState::Pressed {
-                    toggle_main_window(&handle);
+                    widget_windows::schedule_action(&handle, widget_windows::toggle_visible);
                 }
             },
         ) {
@@ -951,7 +804,7 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
             toggle_focus.as_str(),
             move |app, _shortcut, event| {
                 if event.state == ShortcutState::Pressed {
-                    let _ = toggle_focus_mode(app);
+                    let _ = widget_windows::toggle_setting(app, "focusMode");
                 }
             },
         ) {
@@ -964,7 +817,7 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
             toggle_pin.as_str(),
             move |app, _shortcut, event| {
                 if event.state == ShortcutState::Pressed {
-                    let _ = toggle_always_on_top(app);
+                    let _ = widget_windows::toggle_setting(app, "alwaysOnTop");
                 }
             },
         ) {
@@ -1089,43 +942,25 @@ fn ensure_window_on_screen<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     }
 }
 
-fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(w) = app.get_webview_window("main") {
-        // 先修正可能的离屏坐标，再显示/聚焦，确保窗口一定出现在可见区域
-        ensure_window_on_screen(&w);
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
-}
-
-fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(w) = app.get_webview_window("main") {
-        if let Ok(visible) = w.is_visible() {
-            if visible {
-                // 隐藏前保存窗口状态（位置 + 大小；专注模式不写 SIZE）
-                let flags = if read_focus_mode(app) {
-                    StateFlags::POSITION
-                } else {
-                    window_persist_flags()
-                };
-                let _ = app.save_window_state(flags);
-                let _ = w.hide();
-            } else {
-                show_main_window(app);
-            }
-        }
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        widget_windows::schedule_action(app, |app| widget_windows::restore_visible(app, true));
+    }));
+    builder
         .invoke_handler(tauri::generate_handler![
             reminder_action,
-            hide_main_window,
-            set_focus_mode,
-            set_always_on_top,
+            widget_windows::hide_widget_window,
+            widget_windows::set_focus_mode,
+            widget_windows::set_always_on_top,
+            widget_windows::take_list_dialog_request,
+            widget_windows::update_tray_locale,
+            widget_windows::create_todo_list,
+            widget_windows::rename_todo_list,
+            widget_windows::delete_todo_list,
+            widget_windows::move_todo,
             update_shortcuts,
             save_background_image,
             read_background_image,
@@ -1146,70 +981,32 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(window_persist_flags())
+                .with_filter(|label| widget_windows::list_id(label).is_some())
                 .build(),
         )
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .manage(widget_windows::WidgetState::default())
+        .on_window_event(widget_windows::on_window_event)
         .setup(|app| {
-            // 小部件模式：Windows 不在任务栏显示；macOS 不在 Dock 显示（仅托盘）
-            #[cfg(target_os = "windows")]
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_skip_taskbar(true);
-            }
-
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_maximizable(false);
-                let always_on_top = read_always_on_top(app.handle());
-                let _ = window.set_always_on_top(always_on_top);
-            }
+            lists::initialize(app.handle())?;
 
             #[cfg(target_os = "macos")]
             app.set_activation_policy(ActivationPolicy::Accessory);
 
-            let handle = app.handle().clone();
-            let icon = tray_image(&handle);
-
-            // macOS: 仅设置窗口背景色透明
-            // 注意：不要在此再调用 set_title_bar_style。窗口已在配置中用
-            // titleBarStyle=Transparent 创建（不含 FullSizeContentView），
-            // 运行时再切标题栏样式会重设 styleMask，可能把 Titled 留下，
-            // 导致失焦时冒出原生标题栏（表现为「点桌面/其他窗口出现标题栏」）。
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(window) = app.get_webview_window("main") {
-                    // 设置窗口背景色为透明
-                    let _ = window.set_background_color(Some(tauri::utils::config::Color(0, 0, 0, 0)));
-                }
-            }
-
-            let focus_mode = read_focus_mode(app.handle());
-            let always_on_top = read_always_on_top(app.handle());
-            let menu = build_tray_menu(app.handle(), focus_mode, always_on_top)?;
-
+            let icon = tray_image(app.handle());
+            let menu = widget_windows::tray_menu(app.handle()).map_err(std::io::Error::other)?;
             let _tray = TrayIconBuilder::with_id("litenote-tray")
                 .icon(icon)
                 .tooltip("轻签 LiteNote")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "tray_quit" => {
-                        app.exit(0);
-                    }
-                    "tray_show" => {
-                        show_main_window(app);
-                    }
-                    "tray_mode_focus" => {
-                        let _ = apply_focus_mode(app, true);
-                    }
-                    "tray_mode_manage" => {
-                        let _ = apply_focus_mode(app, false);
-                    }
-                    "tray_always_on_top" => {
-                        let _ = toggle_always_on_top(app);
-                    }
-                    _ => {}
+                .on_menu_event(|app, event| {
+                    widget_windows::schedule_action(app, move |app| {
+                        widget_windows::on_tray_menu(app, event.id.as_ref())
+                    });
                 })
                 .on_tray_icon_event(|tray, event| {
                     let app = tray.app_handle();
@@ -1218,14 +1015,14 @@ pub fn run() {
                             button: MouseButton::Left,
                             ..
                         } => {
-                            show_main_window(app);
+                            widget_windows::schedule_action(app, |app| widget_windows::restore_visible(app, true));
                         }
                         TrayIconEvent::Click {
                             button: MouseButton::Left,
                             button_state: MouseButtonState::Up,
                             ..
                         } => {
-                            show_main_window(app);
+                            widget_windows::schedule_action(app, |app| widget_windows::restore_visible(app, true));
                         }
                         _ => {}
                     }
@@ -1235,7 +1032,7 @@ pub fn run() {
             // 启动 Rust 端后台提醒轮询（独立于前端，macOS 窗口隐藏时也能可靠运行）
             start_rust_reminder_poll(app.handle());
 
-            // 启动 Rust 端后台 WebDAV 同步轮询（仅启用时执行单向上传）
+            // 启动 Rust 端后台 WebDAV 同步轮询
             webdav::start_webdav_sync_poll(app.handle());
 
             // 全局快捷键：从设置中读取配置并注册
@@ -1243,20 +1040,19 @@ pub fn run() {
                 eprintln!("[LiteNote] 全局快捷键注册失败: {e}");
             }
 
-            // 启动后强制显示主窗口，避免 window-state 或上次隐藏导致「启动打不开」
-            show_main_window(app.handle());
+            widget_windows::schedule_action(app.handle(), |app| widget_windows::restore_visible(app, false));
 
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app_handle, event| {
+        .run(|_app_handle, event| match event {
+            RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
             #[cfg(target_os = "macos")]
-            if let RunEvent::Reopen { .. } = event {
-                show_main_window(app_handle);
+            RunEvent::Reopen { .. } => {
+                widget_windows::schedule_action(_app_handle, |app| widget_windows::restore_visible(app, true));
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app_handle, event);
+            _ => {}
         });
 }
 

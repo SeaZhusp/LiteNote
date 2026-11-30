@@ -57,8 +57,8 @@ export async function webdavRestore(cfg: {
   user: string;
   pass: string;
   remotePath?: string;
-}): Promise<string> {
-  return await invoke<string>("webdav_restore", { payload: cfg });
+}, legacy = false): Promise<string> {
+  return await invoke<string>("webdav_restore", { payload: cfg, legacy });
 }
 
 /** 读取同步状态。 */

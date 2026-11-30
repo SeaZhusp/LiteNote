@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Locale } from "@/i18n";
@@ -11,6 +12,7 @@ interface AboutModalProps {
 
 export function AboutModal({ open, locale, onClose }: AboutModalProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
+  const [version, setVersion] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -20,6 +22,10 @@ export function AboutModal({ open, locale, onClose }: AboutModalProps) {
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (open) void getVersion().then(setVersion).catch(() => {});
+  }, [open]);
 
   if (!open) return null;
 
@@ -40,6 +46,7 @@ export function AboutModal({ open, locale, onClose }: AboutModalProps) {
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-base font-semibold" style={{ color: "var(--ln-theme-text)" }}>
             {isZh ? "关于轻签" : "About LiteNote"}
+            {version ? <span className="ml-2 text-xs font-normal">v{version}</span> : null}
           </h2>
           <button
             type="button"

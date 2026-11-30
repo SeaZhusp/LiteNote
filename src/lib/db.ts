@@ -1,13 +1,24 @@
 import Database from "@tauri-apps/plugin-sql";
 import type { TodoItem } from "@/types/todo";
 import type { LocaleMode } from "@/i18n";
+import { currentListId, DEFAULT_LIST_ID } from "@/lib/lists";
 
 const DB_NAME = "sqlite:litenote.db";
 
-/** 单例连接 */
-let _db: Database | null = null;
-/** 并发初始化互斥 Promise：多个调用方同时访问时复用同一个 Promise */
-let _dbInitPromise: Promise<Database> | null = null;
+// Rust preloads a single connection pool before creating any widget.
+export const db = Database.get(DB_NAME);
+
+let pendingTodoWrite: Promise<unknown> = Promise.resolve();
+
+function writeTodo(operation: () => Promise<unknown>): Promise<void> {
+  const write = pendingTodoWrite.then(operation);
+  pendingTodoWrite = write.catch(() => {});
+  return write.then(() => {});
+}
+
+export function flushTodoWrites(): Promise<unknown> {
+  return pendingTodoWrite;
+}
 
 // ──────────────── 设置项默认值（单一真实来源） ────────────────
 
@@ -67,107 +78,10 @@ export interface AppSettings {
   readonly webdavRemotePath: string;
 }
 
-export async function getDb(): Promise<Database> {
-  if (_db) return _db;
-  if (!_dbInitPromise) {
-    _dbInitPromise = Database.load(DB_NAME).then(async (db) => {
-      console.log("[LiteNote] 数据库连接成功:", DB_NAME);
-      await initTables(db);
-      _db = db;
-      return db;
-    }).catch((e) => {
-      _dbInitPromise = null; // 重置，允许后续重试
-      throw e;
-    });
-  }
-  return _dbInitPromise;
-}
-
-/** 是否处于可用状态（非 Tauri 环境等） */
-export function isDbAvailable(): boolean {
-  return _db !== null;
-}
-
-// ──────────────── 表结构初始化（幂等 + 自动补齐缺失列） ────────────────
-
-/**
- * todos 表的期望列定义。
- * 新增字段时追加一项即可，老用户启动时会自动 ALTER TABLE ADD COLUMN 补上。
- */
-const EXPECTED_TODO_COLUMNS: Array<{ name: string; def: string }> = [
-  { name: "id",           def: "TEXT PRIMARY KEY" },
-  { name: "text",         def: "TEXT NOT NULL DEFAULT ''" },
-  { name: "color_id",     def: "TEXT NOT NULL DEFAULT 'none'" },
-  { name: "pinned",       def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "completed",    def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "completed_time", def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "sort_order",   def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "create_time",  def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "update_time",  def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "due_date",     def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "reminded",     def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "is_recurring", def: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "recurrence_type", def: "TEXT NOT NULL DEFAULT 'none'" },
-  { name: "recurrence_config", def: "TEXT NOT NULL DEFAULT ''" },
-  { name: "note", def: "TEXT NOT NULL DEFAULT ''" },
-  { name: "progress", def: "INTEGER NOT NULL DEFAULT 0" },
-];
-
-async function initTables(db: Database): Promise<void> {
-  // 1. 建表（仅新库生效，老库已存在则跳过）
-  await db.execute(`
-    CREATE TABLE IF NOT EXISTS todos (
-      id          TEXT PRIMARY KEY,
-      text        TEXT NOT NULL DEFAULT '',
-      color_id    TEXT NOT NULL DEFAULT 'none',
-      pinned      INTEGER NOT NULL DEFAULT 0,
-      completed   INTEGER NOT NULL DEFAULT 0,
-      completed_time INTEGER NOT NULL DEFAULT 0,
-      sort_order  INTEGER NOT NULL DEFAULT 0,
-      create_time INTEGER NOT NULL DEFAULT 0,
-      update_time INTEGER NOT NULL DEFAULT 0,
-      note        TEXT NOT NULL DEFAULT '',
-      progress    INTEGER NOT NULL DEFAULT 0
-    )
-  `);
-
-  await db.execute(`
-    CREATE TABLE IF NOT EXISTS settings (
-      key   TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    )
-  `);
-
-  // 2. 自动补齐缺失列（老库升级用，不影响已有数据）
-  await ensureColumns(db);
-
-  console.log("[LiteNote] 表结构检查完毕");
-}
-
-/**
- * 对比期望列与实际列，用 ALTER TABLE ADD COLUMN 补上缺失的列。
- * 已有数据不受影响，新列用 DEFAULT 值填充。
- */
-async function ensureColumns(db: Database): Promise<void> {
-  const rows = await db.select<Array<{ name: string }>>(
-    "PRAGMA table_info(todos)",
-  );
-  const existing = new Set(rows.map((r) => r.name));
-
-  for (const col of EXPECTED_TODO_COLUMNS) {
-    if (!existing.has(col.name)) {
-      console.log(`[LiteNote] 补齐缺失列: ${col.name}`);
-      await db.execute(
-        `ALTER TABLE todos ADD COLUMN ${col.name} ${col.def}`,
-      );
-    }
-  }
-}
-
 // ──────────────── Todo CRUD ────────────────
 
 export async function loadTodos(): Promise<TodoItem[]> {
-  const db = await getDb();
+  await flushTodoWrites();
   const rows = await db.select<
     Array<{
       id: string;
@@ -187,7 +101,10 @@ export async function loadTodos(): Promise<TodoItem[]> {
       note: string;
       progress: number;
     }>
-  >("SELECT * FROM todos ORDER BY sort_order ASC, update_time DESC");
+  >(
+    "SELECT * FROM todos WHERE list_id=$1 ORDER BY sort_order ASC, update_time DESC, id ASC",
+    [currentListId()],
+  );
   return rows.map((r) => ({
     id: r.id,
     text: r.text,
@@ -208,11 +125,45 @@ export async function loadTodos(): Promise<TodoItem[]> {
   }));
 }
 
-export async function insertTodo(item: TodoItem): Promise<void> {
-  const db = await getDb();
-  await db.execute(
-    `INSERT INTO todos (id,text,color_id,pinned,completed,completed_time,sort_order,create_time,update_time,due_date,reminded,is_recurring,recurrence_type,recurrence_config,note,progress)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+export function insertTodo(item: TodoItem): Promise<void> {
+  const listId = currentListId();
+  return writeTodo(async () => {
+    const result = await db.execute(
+      `INSERT INTO todos (id,text,color_id,pinned,completed,completed_time,sort_order,
+         create_time,update_time,due_date,reminded,is_recurring,recurrence_type,recurrence_config,note,progress,list_id)
+       SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17
+       WHERE EXISTS (SELECT 1 FROM lists WHERE id=$17 AND deleted=0)`,
+      [
+        item.id,
+        item.text,
+        item.colorId,
+        item.pinned ? 1 : 0,
+        item.completed ? 1 : 0,
+        item.completedTime,
+        item.sortOrder,
+        item.createTime,
+        item.updateTime,
+        item.dueDate,
+        item.reminded ? 1 : 0,
+        item.isRecurring ? 1 : 0,
+        item.recurrenceType,
+        item.recurrenceConfig,
+        item.note,
+        item.progress,
+        listId,
+      ],
+    );
+    if (result.rowsAffected === 0) throw new Error("List is no longer available");
+  });
+}
+
+export function updateTodo(item: TodoItem): Promise<void> {
+  const listId = currentListId();
+  return writeTodo(() => db.execute(
+    `UPDATE todos SET text=$2,color_id=$3,pinned=$4,completed=$5,completed_time=$6,
+       sort_order=$7,update_time=MAX($8,update_time+1),due_date=$9,reminded=$10,
+       is_recurring=$11,recurrence_type=$12,recurrence_config=$13,note=$14,progress=$15
+     WHERE id=$1 AND list_id=$16`,
     [
       item.id,
       item.text,
@@ -221,8 +172,7 @@ export async function insertTodo(item: TodoItem): Promise<void> {
       item.completed ? 1 : 0,
       item.completedTime,
       item.sortOrder,
-      item.createTime,
-      item.updateTime,
+      Math.max(item.updateTime, Date.now()),
       item.dueDate,
       item.reminded ? 1 : 0,
       item.isRecurring ? 1 : 0,
@@ -230,42 +180,17 @@ export async function insertTodo(item: TodoItem): Promise<void> {
       item.recurrenceConfig,
       item.note,
       item.progress,
+      listId,
     ],
-  );
+  ));
 }
 
-export async function updateTodo(item: TodoItem): Promise<void> {
-  const db = await getDb();
-  await db.execute(
-    `UPDATE todos SET text=$2,color_id=$3,pinned=$4,completed=$5,completed_time=$6,sort_order=$7,update_time=$8,due_date=$9,reminded=$10,is_recurring=$11,recurrence_type=$12,recurrence_config=$13,note=$14,progress=$15 WHERE id=$1`,
-    [
-      item.id,
-      item.text,
-      item.colorId,
-      item.pinned ? 1 : 0,
-      item.completed ? 1 : 0,
-      item.completedTime,
-      item.sortOrder,
-      item.updateTime,
-      item.dueDate,
-      item.reminded ? 1 : 0,
-      item.isRecurring ? 1 : 0,
-      item.recurrenceType,
-      item.recurrenceConfig,
-      item.note,
-      item.progress,
-    ],
-  );
+export function removeTodo(id: string): Promise<void> {
+  return writeTodo(() => db.execute("DELETE FROM todos WHERE id=$1 AND list_id=$2", [id, currentListId()]));
 }
 
-export async function removeTodo(id: string): Promise<void> {
-  const db = await getDb();
-  await db.execute("DELETE FROM todos WHERE id=$1", [id]);
-}
-
-export async function clearCompletedTodos(): Promise<void> {
-  const db = await getDb();
-  await db.execute("DELETE FROM todos WHERE completed=1");
+export function clearCompletedTodos(): Promise<void> {
+  return writeTodo(() => db.execute("DELETE FROM todos WHERE completed=1 AND list_id=$1", [currentListId()]));
 }
 
 // ──────────────── Settings CRUD ────────────────
@@ -277,21 +202,27 @@ export async function clearCompletedTodos(): Promise<void> {
  *   DB 有值 → 用 DB 的值
  *   DB 无此 key → 用默认值（不会返回 undefined）
  */
-export async function loadSettings(): Promise<AppSettings> {
-  const db = await getDb();
-  const rows = await db.select<Array<{ key: string; value: string }>>(
-    "SELECT * FROM settings",
-  );
+const WINDOW_SETTINGS = new Set<keyof AppSettings>([
+  "alwaysOnTop", "locked", "focusMode", "fullWindowWidth", "fullWindowHeight",
+]);
 
-  // 先用默认值作为基底，再逐个覆盖有值的字段
+export async function loadSettings(): Promise<AppSettings> {
+  const id = currentListId();
+  const prefix = `window:${id}:`;
+  const rows = await db.select<Array<{ key: string; value: string }>>(
+    "SELECT key,value FROM settings WHERE key NOT LIKE 'window:%' OR key LIKE $1",
+    [`${prefix}%`],
+  );
   const result: Record<string, unknown> = { ...DEFAULT_SETTINGS };
-  for (const r of rows) {
-    if (Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, r.key)) {
-      try {
-        result[r.key] = JSON.parse(r.value);
-      } catch {
-        result[r.key] = r.value;
-      }
+  for (const row of rows) {
+    const scoped = row.key.startsWith(prefix);
+    const key = scoped ? row.key.slice(prefix.length) : row.key;
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) continue;
+    if (scoped !== (id !== DEFAULT_LIST_ID && WINDOW_SETTINGS.has(key as keyof AppSettings))) continue;
+    try {
+      result[key] = JSON.parse(row.value);
+    } catch {
+      result[key] = row.value;
     }
   }
   return result as unknown as AppSettings;
@@ -301,9 +232,10 @@ export async function saveSetting<K extends keyof AppSettings>(
   key: K,
   value: AppSettings[K],
 ): Promise<void> {
-  const db = await getDb();
+  const id = currentListId();
+  const storageKey = id !== DEFAULT_LIST_ID && WINDOW_SETTINGS.has(key) ? `window:${id}:${key}` : key;
   await db.execute(
     `INSERT INTO settings (key,value) VALUES ($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-    [key, typeof value === "string" ? value : JSON.stringify(value)],
+    [storageKey, typeof value === "string" ? value : JSON.stringify(value)],
   );
 }

@@ -37,4 +37,5 @@ aes-gcm = "0.10"
 base64 = "0.22"
 http = "1"
 rand = "0.8"
+tauri-plugin-single-instance = "2"
 

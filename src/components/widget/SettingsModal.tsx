@@ -617,8 +617,8 @@ function SyncSettings({ locale }: { locale: Locale }) {
     }
   };
 
-  const onRestore = async () => {
-    if (!window.confirm(mk("syncRestoreConfirm"))) return;
+  const onRestore = async (legacy = false) => {
+    if (!window.confirm(mk(legacy ? "syncRestoreLegacyConfirm" : "syncRestoreConfirm"))) return;
     setBusy("sync");
     setStatus(mk("syncSyncing"));
     try {
@@ -629,7 +629,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
         user,
         pass,
         remotePath,
-      });
+      }, legacy);
       setStatus(msg);
       // 通知主界面刷新待办
       window.dispatchEvent(new CustomEvent("litenote-webdav-restored"));
@@ -733,6 +733,9 @@ function SyncSettings({ locale }: { locale: Locale }) {
             value={remotePath}
             onChange={(e) => setRemotePath(e.target.value)}
           />
+          <span className="text-[10px] [overflow-wrap:anywhere]" style={{ color: "var(--ln-theme-text-muted)" }}>
+            {t(locale, "syncRemotePathHint", { path: (remotePath.trim() || "/LiteNote/litenote.json").replace(/\.json$/, "") + ".v2.json" })}
+          </span>
         </div>
 
         <div className="flex gap-2">
@@ -758,12 +761,21 @@ function SyncSettings({ locale }: { locale: Locale }) {
 
         <button
           type="button"
-          onClick={onRestore}
+          onClick={() => void onRestore()}
           disabled={busy !== "" || !enabled}
           className="w-full rounded-md py-1.5 text-xs font-medium transition disabled:opacity-40"
           style={{ background: "var(--ln-theme-surface)", color: "#f87171", border: "1px solid var(--ln-theme-border)" }}
         >
           {mk("syncRestore")}
+        </button>
+        <button
+          type="button"
+          onClick={() => void onRestore(true)}
+          disabled={busy !== "" || !enabled}
+          className="w-full rounded-md py-1 text-xs underline disabled:opacity-40"
+          style={{ color: "var(--ln-theme-text-secondary)" }}
+        >
+          {mk("syncRestoreLegacy")}
         </button>
       </div>
 

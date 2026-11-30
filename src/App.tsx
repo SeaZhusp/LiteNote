@@ -3,7 +3,6 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { WidgetShell } from "@/components/widget/WidgetShell";
 import { ReminderWindow } from "@/components/window/ReminderWindow";
 import { useAppInit } from "@/hooks/useAppInit";
-import { startReminderPoll } from "@/lib/reminderPoll";
 import { useSettingsStore } from "@/stores/settingsStore";
 
 function App() {
@@ -25,7 +24,6 @@ function App() {
 function MainApp() {
   useAppInit(true);
 
-  const initialized = useSettingsStore((s) => s.initialized);
   const theme = useSettingsStore((s) => s.theme);
   const locked = useSettingsStore((s) => s.locked);
 
@@ -38,12 +36,6 @@ function MainApp() {
   useEffect(() => {
     document.documentElement.classList.toggle("ln-locked", locked);
   }, [locked]);
-
-  useEffect(() => {
-    if (initialized) {
-      startReminderPoll();
-    }
-  }, [initialized]);
 
   return (
     <ErrorBoundary>
