@@ -5,10 +5,12 @@ import {
   DndContext,
   DragOverlay,
   pointerWithin,
+  rectIntersection,
   PointerSensor,
   KeyboardSensor,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
@@ -313,6 +315,19 @@ export function WidgetShell() {
     }),
   );
 
+  const detectDragTarget = useCallback<CollisionDetection>((args) => {
+    const detect = args.pointerCoordinates ? pointerWithin : rectIntersection;
+    if (!autoSortByPriority && args.pointerCoordinates) return detect(args);
+
+    const priorityGroup = args.active.data.current?.priorityGroup;
+    const droppableContainers = args.droppableContainers.filter(({ data }) => {
+      const target = data.current;
+      if (target?.type === "day") return !!args.pointerCoordinates;
+      return target?.type === "todo" && (!autoSortByPriority || target.priorityGroup === priorityGroup);
+    });
+    return detect({ ...args, droppableContainers });
+  }, [autoSortByPriority]);
+
   // 拖拽开始：记录被拖的待办
   const handleDragStart = useCallback((event: DragStartEvent) => {
     setActiveDragId(String(event.active.id));
@@ -338,8 +353,8 @@ export function WidgetShell() {
           setTodoDueDate(activeId, endOfDay(overData.date));
           setSelectedDate(overData.date);
         }
-      } else if (!autoSortByPriority && activeId !== overId) {
-        reorderTodos(activeId, overId);
+      } else if (overData?.type === "todo") {
+        reorderTodos(activeId, overId, autoSortByPriority);
       }
     },
     [setTodoDueDate, reorderTodos, todos, autoSortByPriority],
@@ -420,9 +435,10 @@ export function WidgetShell() {
 
         <DndContext
           sensors={sensors}
-          collisionDetection={pointerWithin}
+          collisionDetection={detectDragTarget}
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
+          onDragCancel={() => setActiveDragId(null)}
         >
           {!clockCollapsed ? <ClockSection locale={locale} /> : null}
 
@@ -471,7 +487,6 @@ export function WidgetShell() {
             locale={locale}
             todos={filteredTodos}
             autoSortByPriority={autoSortByPriority}
-            calendarVisible={!weekCalendarCollapsed}
             todoView={todoView}
             selectedId={selectedId}
             editingId={editingId}

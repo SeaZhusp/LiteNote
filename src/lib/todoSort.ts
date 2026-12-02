@@ -1,19 +1,25 @@
 import { TODO_COLOR_IMPORTANCE_ORDER } from "@/lib/todoImportanceColors";
 import type { TodoItem } from "@/types/todo";
 
+export function prioritySortGroup(todo: TodoItem): number {
+  const priority = Math.max(0, TODO_COLOR_IMPORTANCE_ORDER.indexOf(todo.colorId));
+  return priority + (todo.pinned ? TODO_COLOR_IMPORTANCE_ORDER.length : 0);
+}
+
+export function compareManualOrder(a: TodoItem, b: TodoItem): number {
+  if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+  // 已完成的按完成时间倒序；未完成的回退到更新时间倒序
+  const at = a.completed ? a.completedTime : a.updateTime;
+  const bt = b.completed ? b.completedTime : b.updateTime;
+  return bt - at;
+}
+
 export function sortTodos(list: TodoItem[], byPriority = false): TodoItem[] {
   return [...list].sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    if (byPriority) {
-      const aPriority = Math.max(0, TODO_COLOR_IMPORTANCE_ORDER.indexOf(a.colorId));
-      const bPriority = Math.max(0, TODO_COLOR_IMPORTANCE_ORDER.indexOf(b.colorId));
-      if (aPriority !== bPriority) return bPriority - aPriority;
-    }
-    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-    // 已完成的按完成时间倒序；未完成的回退到更新时间倒序
-    const at = a.completed ? a.completedTime : a.updateTime;
-    const bt = b.completed ? b.completedTime : b.updateTime;
-    return bt - at;
+    const groupOrder = byPriority
+      ? prioritySortGroup(b) - prioritySortGroup(a)
+      : Number(b.pinned) - Number(a.pinned);
+    return groupOrder || compareManualOrder(a, b);
   });
 }
 

@@ -187,6 +187,23 @@ export function updateTodo(item: TodoItem): Promise<void> {
   ));
 }
 
+export function updateTodoOrders(
+  items: Pick<TodoItem, "id" | "sortOrder">[],
+  updateTime: number,
+): Promise<void> {
+  const listId = currentListId();
+  const orders = items.map(({ id, sortOrder }) => ({ id, sortOrder }));
+  return writeTodo(() => db.execute(
+    `UPDATE todos
+     SET sort_order=json_extract(orders.value, '$.sortOrder'),
+         update_time=MAX($2,todos.update_time+1)
+     FROM json_each($1) AS orders
+     WHERE todos.id=json_extract(orders.value, '$.id') AND todos.list_id=$3 AND todos.completed=0
+       AND todos.sort_order<>json_extract(orders.value, '$.sortOrder')`,
+    [JSON.stringify(orders), updateTime, listId],
+  ));
+}
+
 export function removeTodo(id: string): Promise<void> {
   return writeTodo(() => db.execute("DELETE FROM todos WHERE id=$1 AND list_id=$2", [id, currentListId()]));
 }
