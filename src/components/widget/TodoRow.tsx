@@ -149,10 +149,10 @@ function ManagementTodoRow({
   const hasNote = todo.note.trim().length > 0;
   const hasProgress = todo.progress > 0;
 
-  // 仅未完成且非编辑态的待办可拖拽
+  // 编辑中和已完成的行禁止拖动，其余行为由列表决定。
   const sortable = useSortable({
     id: todo.id,
-    disabled: todo.completed || editing,
+    disabled: todo.completed || editing ? { draggable: true } : undefined,
     data: { type: "todo" as const },
   });
 

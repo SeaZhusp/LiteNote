@@ -66,6 +66,8 @@ export function WidgetShell() {
   const setClockCollapsed = useSettingsStore((s) => s.setClockCollapsed);
   const weekCalendarCollapsed = useSettingsStore((s) => s.weekCalendarCollapsed);
   const setWeekCalendarCollapsed = useSettingsStore((s) => s.setWeekCalendarCollapsed);
+  const autoSortByPriority = useSettingsStore((s) => s.autoSortByPriority);
+  const setAutoSortByPriority = useSettingsStore((s) => s.setAutoSortByPriority);
   const autoStart = useSettingsStore((s) => s.autoStart);
   const setAutoStart = useSettingsStore((s) => s.setAutoStart);
   const theme = useSettingsStore((s) => s.theme);
@@ -336,11 +338,11 @@ export function WidgetShell() {
           setTodoDueDate(activeId, endOfDay(overData.date));
           setSelectedDate(overData.date);
         }
-      } else if (activeId !== overId) {
+      } else if (!autoSortByPriority && activeId !== overId) {
         reorderTodos(activeId, overId);
       }
     },
-    [setTodoDueDate, reorderTodos, todos],
+    [setTodoDueDate, reorderTodos, todos, autoSortByPriority],
   );
 
   return (
@@ -370,6 +372,7 @@ export function WidgetShell() {
             <FocusDragHandle title={listTitle} />
             <TodoList
               focusMode
+              autoSortByPriority={autoSortByPriority}
               locale={locale}
               todos={focusActiveTodos}
               selectedId={null}
@@ -467,6 +470,8 @@ export function WidgetShell() {
           <TodoList
             locale={locale}
             todos={filteredTodos}
+            autoSortByPriority={autoSortByPriority}
+            calendarVisible={!weekCalendarCollapsed}
             todoView={todoView}
             selectedId={selectedId}
             editingId={editingId}
@@ -518,6 +523,8 @@ export function WidgetShell() {
           onSetClockCollapsed={setClockCollapsed}
           weekCalendarCollapsed={weekCalendarCollapsed}
           onSetWeekCalendarCollapsed={setWeekCalendarCollapsed}
+          autoSortByPriority={autoSortByPriority}
+          onSetAutoSortByPriority={setAutoSortByPriority}
           autoStart={autoStart}
           onSetAutoStart={setAutoStart}
           theme={theme}

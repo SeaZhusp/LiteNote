@@ -1,8 +1,14 @@
+import { TODO_COLOR_IMPORTANCE_ORDER } from "@/lib/todoImportanceColors";
 import type { TodoItem } from "@/types/todo";
 
-export function sortTodos(list: TodoItem[]): TodoItem[] {
+export function sortTodos(list: TodoItem[], byPriority = false): TodoItem[] {
   return [...list].sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (byPriority) {
+      const aPriority = Math.max(0, TODO_COLOR_IMPORTANCE_ORDER.indexOf(a.colorId));
+      const bPriority = Math.max(0, TODO_COLOR_IMPORTANCE_ORDER.indexOf(b.colorId));
+      if (aPriority !== bPriority) return bPriority - aPriority;
+    }
     if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
     // 已完成的按完成时间倒序；未完成的回退到更新时间倒序
     const at = a.completed ? a.completedTime : a.updateTime;

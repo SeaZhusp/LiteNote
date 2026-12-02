@@ -1,6 +1,6 @@
 import type { TodoColorId } from "@/types/todo";
 
-/** 重要程度由低到高，用于菜单展示顺序 */
+/** 重要程度由低到高 */
 export const TODO_COLOR_IMPORTANCE_ORDER: readonly TodoColorId[] = [
   "none",
   "attention",

@@ -28,6 +28,7 @@ export type ThemeId = "glass" | "dark" | "light";
 export const DEFAULT_SETTINGS = {
   clockCollapsed: true,
   weekCalendarCollapsed: true,
+  autoSortByPriority: false,
   panelOpacity: 0.88,
   localeMode: "system" as LocaleMode,
   alwaysOnTop: false,
@@ -57,6 +58,7 @@ export const DEFAULT_SETTINGS = {
 export interface AppSettings {
   readonly clockCollapsed: boolean;
   readonly weekCalendarCollapsed: boolean;
+  readonly autoSortByPriority: boolean;
   readonly panelOpacity: number;
   readonly localeMode: LocaleMode;
   readonly alwaysOnTop: boolean;
