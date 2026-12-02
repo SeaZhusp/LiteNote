@@ -28,6 +28,7 @@ export type ThemeId = "glass" | "dark" | "light";
 export const DEFAULT_SETTINGS = {
   clockCollapsed: true,
   weekCalendarCollapsed: true,
+  autoSortByPriority: false,
   panelOpacity: 0.88,
   localeMode: "system" as LocaleMode,
   alwaysOnTop: false,
@@ -57,6 +58,7 @@ export const DEFAULT_SETTINGS = {
 export interface AppSettings {
   readonly clockCollapsed: boolean;
   readonly weekCalendarCollapsed: boolean;
+  readonly autoSortByPriority: boolean;
   readonly panelOpacity: number;
   readonly localeMode: LocaleMode;
   readonly alwaysOnTop: boolean;
@@ -182,6 +184,23 @@ export function updateTodo(item: TodoItem): Promise<void> {
       item.progress,
       listId,
     ],
+  ));
+}
+
+export function updateTodoOrders(
+  items: Pick<TodoItem, "id" | "sortOrder">[],
+  updateTime: number,
+): Promise<void> {
+  const listId = currentListId();
+  const orders = items.map(({ id, sortOrder }) => ({ id, sortOrder }));
+  return writeTodo(() => db.execute(
+    `UPDATE todos
+     SET sort_order=json_extract(orders.value, '$.sortOrder'),
+         update_time=MAX($2,todos.update_time+1)
+     FROM json_each($1) AS orders
+     WHERE todos.id=json_extract(orders.value, '$.id') AND todos.list_id=$3 AND todos.completed=0
+       AND todos.sort_order<>json_extract(orders.value, '$.sortOrder')`,
+    [JSON.stringify(orders), updateTime, listId],
   ));
 }
 

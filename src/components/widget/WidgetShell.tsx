@@ -5,10 +5,12 @@ import {
   DndContext,
   DragOverlay,
   pointerWithin,
+  rectIntersection,
   PointerSensor,
   KeyboardSensor,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
@@ -66,6 +68,8 @@ export function WidgetShell() {
   const setClockCollapsed = useSettingsStore((s) => s.setClockCollapsed);
   const weekCalendarCollapsed = useSettingsStore((s) => s.weekCalendarCollapsed);
   const setWeekCalendarCollapsed = useSettingsStore((s) => s.setWeekCalendarCollapsed);
+  const autoSortByPriority = useSettingsStore((s) => s.autoSortByPriority);
+  const setAutoSortByPriority = useSettingsStore((s) => s.setAutoSortByPriority);
   const autoStart = useSettingsStore((s) => s.autoStart);
   const setAutoStart = useSettingsStore((s) => s.setAutoStart);
   const theme = useSettingsStore((s) => s.theme);
@@ -311,6 +315,19 @@ export function WidgetShell() {
     }),
   );
 
+  const detectDragTarget = useCallback<CollisionDetection>((args) => {
+    const detect = args.pointerCoordinates ? pointerWithin : rectIntersection;
+    if (!autoSortByPriority && args.pointerCoordinates) return detect(args);
+
+    const priorityGroup = args.active.data.current?.priorityGroup;
+    const droppableContainers = args.droppableContainers.filter(({ data }) => {
+      const target = data.current;
+      if (target?.type === "day") return !!args.pointerCoordinates;
+      return target?.type === "todo" && (!autoSortByPriority || target.priorityGroup === priorityGroup);
+    });
+    return detect({ ...args, droppableContainers });
+  }, [autoSortByPriority]);
+
   // 拖拽开始：记录被拖的待办
   const handleDragStart = useCallback((event: DragStartEvent) => {
     setActiveDragId(String(event.active.id));
@@ -336,11 +353,11 @@ export function WidgetShell() {
           setTodoDueDate(activeId, endOfDay(overData.date));
           setSelectedDate(overData.date);
         }
-      } else if (activeId !== overId) {
-        reorderTodos(activeId, overId);
+      } else if (overData?.type === "todo") {
+        reorderTodos(activeId, overId, autoSortByPriority);
       }
     },
-    [setTodoDueDate, reorderTodos, todos],
+    [setTodoDueDate, reorderTodos, todos, autoSortByPriority],
   );
 
   return (
@@ -370,6 +387,7 @@ export function WidgetShell() {
             <FocusDragHandle title={listTitle} />
             <TodoList
               focusMode
+              autoSortByPriority={autoSortByPriority}
               locale={locale}
               todos={focusActiveTodos}
               selectedId={null}
@@ -417,9 +435,10 @@ export function WidgetShell() {
 
         <DndContext
           sensors={sensors}
-          collisionDetection={pointerWithin}
+          collisionDetection={detectDragTarget}
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
+          onDragCancel={() => setActiveDragId(null)}
         >
           {!clockCollapsed ? <ClockSection locale={locale} /> : null}
 
@@ -467,6 +486,7 @@ export function WidgetShell() {
           <TodoList
             locale={locale}
             todos={filteredTodos}
+            autoSortByPriority={autoSortByPriority}
             todoView={todoView}
             selectedId={selectedId}
             editingId={editingId}
@@ -518,6 +538,8 @@ export function WidgetShell() {
           onSetClockCollapsed={setClockCollapsed}
           weekCalendarCollapsed={weekCalendarCollapsed}
           onSetWeekCalendarCollapsed={setWeekCalendarCollapsed}
+          autoSortByPriority={autoSortByPriority}
+          onSetAutoSortByPriority={setAutoSortByPriority}
           autoStart={autoStart}
           onSetAutoStart={setAutoStart}
           theme={theme}

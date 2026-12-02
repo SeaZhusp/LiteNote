@@ -13,6 +13,7 @@ import {
 export interface SettingsState {
   clockCollapsed: boolean;
   weekCalendarCollapsed: boolean;
+  autoSortByPriority: boolean;
   panelOpacity: number;
   localeMode: LocaleMode;
   alwaysOnTop: boolean;
@@ -41,6 +42,7 @@ export interface SettingsActions {
   setLocaleMode: (m: LocaleMode) => void;
   setClockCollapsed: (v: boolean) => void;
   setWeekCalendarCollapsed: (v: boolean) => void;
+  setAutoSortByPriority: (v: boolean) => void;
   setAlwaysOnTop: (v: boolean) => void;
   setAutoStart: (v: boolean) => void;
   setTheme: (t: ThemeId) => void;
@@ -76,6 +78,9 @@ function dbWrite(
 }
 
 // ──────────────── Store ────────────────
+
+// 串行保存，保证快速拨动开关时最后一次选择最终写入数据库。
+let prioritySortWrite = Promise.resolve();
 
 export const useSettingsStore = create<SettingsState & SettingsActions>()(
   (set) => ({
@@ -153,6 +158,27 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         saveSetting("weekCalendarCollapsed", v),
         "saveSetting(weekCalendarCollapsed)",
         (msg) => set({ lastError: msg }),
+        emitSettingsChanged,
+      );
+    },
+
+    setAutoSortByPriority: (v) => {
+      set({ autoSortByPriority: v });
+      const write = prioritySortWrite.catch(() => {}).then(() =>
+        saveSetting("autoSortByPriority", v),
+      );
+      prioritySortWrite = write;
+      dbWrite(
+        write,
+        "saveSetting(autoSortByPriority)",
+        (msg) => {
+          set({ lastError: msg });
+          if (prioritySortWrite === write) {
+            void loadSettings().then(({ autoSortByPriority }) => {
+              if (prioritySortWrite === write) set({ autoSortByPriority });
+            }).catch(() => {});
+          }
+        },
         emitSettingsChanged,
       );
     },

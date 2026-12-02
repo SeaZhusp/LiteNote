@@ -5,6 +5,7 @@ import { useTodoStore } from "@/stores/todoStore";
 import type { Locale } from "@/i18n";
 import { t } from "@/i18n";
 import { COLOR_DOT_STYLE } from "@/lib/itemColors";
+import { prioritySortGroup } from "@/lib/todoSort";
 import { formatDueDate } from "@/lib/dueDate";
 import { formatRecurrence, formatRecurrenceShort, computeNextDueDate } from "@/lib/recurrence";
 import type { TodoItem } from "@/types/todo";
@@ -149,11 +150,10 @@ function ManagementTodoRow({
   const hasNote = todo.note.trim().length > 0;
   const hasProgress = todo.progress > 0;
 
-  // 仅未完成且非编辑态的待办可拖拽
   const sortable = useSortable({
     id: todo.id,
-    disabled: todo.completed || editing,
-    data: { type: "todo" as const },
+    disabled: { draggable: todo.completed || editing, droppable: todo.completed },
+    data: { type: "todo" as const, priorityGroup: prioritySortGroup(todo) },
   });
 
   // 每分钟刷新当前时间戳，确保逾期状态能自动更新

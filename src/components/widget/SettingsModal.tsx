@@ -20,6 +20,8 @@ interface SettingsModalProps {
   onSetClockCollapsed: (v: boolean) => void;
   weekCalendarCollapsed: boolean;
   onSetWeekCalendarCollapsed: (v: boolean) => void;
+  autoSortByPriority: boolean;
+  onSetAutoSortByPriority: (v: boolean) => void;
   autoStart: boolean;
   onSetAutoStart: (v: boolean) => void;
   theme: ThemeId;
@@ -798,6 +800,8 @@ export function SettingsModal({
   onSetClockCollapsed,
   weekCalendarCollapsed,
   onSetWeekCalendarCollapsed,
+  autoSortByPriority,
+  onSetAutoSortByPriority,
   autoStart,
   onSetAutoStart,
   theme,
@@ -1002,6 +1006,16 @@ export function SettingsModal({
             onChange={(v) => onSetWeekCalendarCollapsed(!v)}
             label={mk("showWeekCalendarSection")}
           />
+          <div>
+            <Switch
+              checked={autoSortByPriority}
+              onChange={onSetAutoSortByPriority}
+              label={mk("autoSortByPriority")}
+            />
+            <p className="mt-1 text-xs" style={{ color: "var(--ln-theme-text-secondary)" }}>
+              {mk("autoSortByPriorityHint")}
+            </p>
+          </div>
           <Switch
             checked={autoStart}
             onChange={onSetAutoStart}

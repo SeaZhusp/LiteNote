@@ -22,6 +22,7 @@ interface TodoListProps {
   emptyHint: string;
   /** 专注模式：仅未完成、只读列表 */
   focusMode?: boolean;
+  autoSortByPriority: boolean;
   /** 视图筛选：进行中 / 已完成（由 WidgetShell 的 Segment 控制） */
   todoView?: "active" | "completed";
   /** 周日历选中日期（null 表示不筛选）；已完成视图按 completedTime 落在当天叠加过滤 */
@@ -46,6 +47,7 @@ export function TodoList({
   editingId,
   emptyHint,
   focusMode = false,
+  autoSortByPriority,
   todoView = "active",
   selectedDate = null,
   onSelect,
@@ -72,13 +74,14 @@ export function TodoList({
         (x) => effCt(x) >= dayStart && effCt(x) <= dayEnd,
       );
     }
+    const activeSorted = sortTodos(active, autoSortByPriority);
     return {
-      activeSorted: sortTodos(active),
+      activeSorted,
       completedSorted: sortTodos(done),
-      activeIds: active.map((x) => x.id),
+      activeIds: activeSorted.map((x) => x.id),
       completedBuckets: bucketCompletedByTime(done),
     };
-  }, [todos, selectedDate]);
+  }, [todos, selectedDate, autoSortByPriority]);
 
   // 已完成视图：分组折叠态（默认全部展开）
   const [collapsedBuckets, setCollapsedBuckets] = useState<

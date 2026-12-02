@@ -7,10 +7,12 @@ import {
   loadTodos,
   insertTodo,
   updateTodo,
+  updateTodoOrders,
   removeTodo,
   clearCompletedTodos as dbClearCompleted,
 } from "@/lib/db";
 import { computeNextDueDate } from "@/lib/recurrence";
+import { compareManualOrder, prioritySortGroup } from "@/lib/todoSort";
 
 // ──────────────── 类型定义 ────────────────
 
@@ -48,8 +50,8 @@ export interface TodoStoreActions {
   ) => void;
   /** 直接更新一条 todo（用于自动推进循环时间等场景） */
   updateTodoDirect: (id: string, dueDate: number) => void;
-  /** 拖拽排序：将 fromId 移到 toId 的位置 */
-  reorderTodos: (fromId: string, toId: string) => void;
+  /** 拖拽排序：自动排序开启时，仅调整相同置顶状态、相同优先级的待办 */
+  reorderTodos: (fromId: string, toId: string, byPriority?: boolean) => void;
   /** 复制待办到指定截止日期（生成新条目，原始不变） */
   duplicateTodo: (id: string, dueDate: number) => void;
   clearError: () => void;
@@ -410,40 +412,44 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
       }
     },
 
-    reorderTodos: (fromId, toId) => {
+    reorderTodos: (fromId, toId, byPriority = false) => {
       const { todos } = get();
-      // 仅在活跃待办中排序
+      if (fromId === toId) return;
       const active = todos.filter((x) => !x.completed);
-      const completed = todos.filter((x) => x.completed);
+      const source = active.find((item) => item.id === fromId);
+      if (!source) return;
+      const group = prioritySortGroup(source);
+      const isInGroup = (item: TodoItem) => prioritySortGroup(item) === group;
+      if (byPriority) active.sort(compareManualOrder);
+      const sortable = byPriority ? active.filter(isInGroup) : active;
+      const fromIndex = sortable.findIndex((item) => item.id === fromId);
+      const toIndex = sortable.findIndex((item) => item.id === toId);
+      if (toIndex < 0) return;
 
-      const fromIdx = active.findIndex((x) => x.id === fromId);
-      const toIdx = active.findIndex((x) => x.id === toId);
-      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+      const [moved] = sortable.splice(fromIndex, 1);
+      sortable.splice(toIndex, 0, moved);
 
-      const reordered = [...active];
-      const [moved] = reordered.splice(fromIdx, 1);
-      reordered.splice(toIdx, 0, moved);
-
+      // 组内调整沿用组员在手动顺序里的位置，保留其他待办的相对顺序。
+      let groupIndex = 0;
+      const reordered = byPriority
+        ? active.map((item) => isInGroup(item) ? sortable[groupIndex++] : item)
+        : sortable;
+      // 已有排序值重复时重新编号，确保组内调整重启后仍可恢复。
+      const keepExistingOrders = byPriority && new Set(active.map((item) => item.sortOrder)).size === active.length;
       const now = Date.now();
-      const updated = [
-        ...reordered.map((t, i) => ({
-          ...t,
-          sortOrder: i + 1,
-          updateTime: now,
-        })),
-        ...completed,
-      ];
+      const updated = reordered.map((item, index) => {
+        const sortOrder = keepExistingOrders ? active[index].sortOrder : index + 1;
+        if (item.sortOrder === sortOrder) return item;
+        return { ...item, sortOrder, updateTime: Math.max(now, item.updateTime + 1) };
+      });
 
-      set({ todos: updated });
-
-      // 异步写入 DB
-      for (const t of updated) {
-        dbWrite(
-          updateTodo(t),
-          "reorderTodos",
-          (msg) => set({ lastError: msg }),
-        );
-      }
+      set({ todos: [...updated, ...todos.filter((item) => item.completed)] });
+      dbWrite(updateTodoOrders(updated, now), "reorderTodos", (msg) => {
+        set({ lastError: msg });
+        void get().reloadFromDb().catch((error) => {
+          console.error("[LiteNote] 重新加载待办失败:", error);
+        });
+      });
     },
 
     duplicateTodo: (id, dueDate) => {
