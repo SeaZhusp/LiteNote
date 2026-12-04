@@ -32,12 +32,12 @@ export const FULL_SIZE_MAX_HEIGHT = DEFAULT_FULL_WINDOW_HEIGHT * 2;
 
 export type WindowLogicalSize = { width: number; height: number };
 
-/** 完整模式窗口高度下限（低于此视为专注模式尺寸，不可写入 fullWindow*） */
-export function isLikelyFullModeSize(size: WindowLogicalSize): boolean {
-  return size.height > FOCUS_MAX_HEIGHT + 24;
+/** 允许手动缩矮的完整模式窗口，保留对异常膨胀尺寸的检查。 */
+export function isValidFullModeSize(size: WindowLogicalSize): boolean {
+  return size.width > 0 && size.height > 0 && !isOversizedFullSize(size);
 }
 
-/** 从 settings 解析完整模式尺寸，过滤专注模式高度与异常膨胀值 */
+/** 从 settings 解析进入专注模式前保存的完整尺寸。 */
 export function resolveStoredFullSize(
   width: number | undefined,
   height: number | undefined,
@@ -46,16 +46,7 @@ export function resolveStoredFullSize(
     width: width ?? DEFAULT_FULL_WINDOW_WIDTH,
     height: height ?? DEFAULT_FULL_WINDOW_HEIGHT,
   };
-  if (!isLikelyFullModeSize(full)) {
-    return {
-      width: DEFAULT_FULL_WINDOW_WIDTH,
-      height: DEFAULT_FULL_WINDOW_HEIGHT,
-    };
-  }
-  if (
-    full.width > FULL_SIZE_MAX_WIDTH ||
-    full.height > FULL_SIZE_MAX_HEIGHT
-  ) {
+  if (!isValidFullModeSize(full)) {
     return {
       width: DEFAULT_FULL_WINDOW_WIDTH,
       height: DEFAULT_FULL_WINDOW_HEIGHT,
@@ -66,8 +57,7 @@ export function resolveStoredFullSize(
 
 export function isOversizedFullSize(size: WindowLogicalSize): boolean {
   return (
-    isLikelyFullModeSize(size) &&
-    (size.width > FULL_SIZE_MAX_WIDTH || size.height > FULL_SIZE_MAX_HEIGHT)
+    size.width > FULL_SIZE_MAX_WIDTH || size.height > FULL_SIZE_MAX_HEIGHT
   );
 }
 
