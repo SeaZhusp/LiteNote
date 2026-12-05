@@ -184,6 +184,7 @@ export function WidgetShell() {
 
   const {
     todos,
+    draftTodo,
     completedCount,
     menuTodo,
     selectedId,
@@ -199,7 +200,9 @@ export function WidgetShell() {
     setMenu,
     setConfirmClear,
     setConfirmDeleteId,
-    handleAdd,
+    startTodoDraft,
+    updateTodoDraft,
+    commitTodoDraft,
     handleSelect,
     handleContextMenu,
     handleEndEdit,
@@ -229,7 +232,8 @@ export function WidgetShell() {
     if (!focusMode) return;
     setMenu(null);
     handleEndEdit();
-  }, [focusMode, setMenu, handleEndEdit]);
+    commitTodoDraft();
+  }, [focusMode, setMenu, handleEndEdit, commitTodoDraft]);
 
   // 当前拖拽中的待办 id（用于 DragOverlay）
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
@@ -290,8 +294,9 @@ export function WidgetShell() {
 
   // 添加待办时，若当前选中了日期则自动附上截止时间（当天 23:59:59）
   const handleAddWithDate = useCallback(() => {
-    handleAdd(selectedDate !== null ? endOfDay(selectedDate) : undefined);
-  }, [handleAdd, selectedDate]);
+    setTodoView("active");
+    startTodoDraft(selectedDate !== null ? endOfDay(selectedDate) : undefined);
+  }, [startTodoDraft, selectedDate]);
 
   // 导出待办
   const handleExport = useCallback(() => {
@@ -467,6 +472,12 @@ export function WidgetShell() {
           <TodoList
             locale={locale}
             todos={filteredTodos}
+            draft={draftTodo ? {
+              text: draftTodo.text,
+              readOnly: draftTodo.saving,
+              onChange: updateTodoDraft,
+              onEnd: commitTodoDraft,
+            } : undefined}
             todoView={todoView}
             selectedId={selectedId}
             editingId={editingId}

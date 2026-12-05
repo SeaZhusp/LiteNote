@@ -8,7 +8,7 @@ import { t } from "@/i18n";
 import { sortTodos, bucketCompletedByTime } from "@/lib/todoSort";
 import { FOCUS_MAX_LIST_HEIGHT } from "@/lib/focusWindowSize";
 import type { TodoItem } from "@/types/todo";
-import { TodoRow } from "./TodoRow";
+import { TodoRow, TodoTextEditor } from "./TodoRow";
 
 const emptyCenter =
   "flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-6 text-center text-sm";
@@ -17,6 +17,12 @@ const emptyStyle = { color: "var(--ln-theme-text-secondary)" } as React.CSSPrope
 interface TodoListProps {
   locale: Locale;
   todos: TodoItem[];
+  draft?: {
+    text: string;
+    readOnly: boolean;
+    onChange: (text: string) => void;
+    onEnd: () => void;
+  };
   selectedId: string | null;
   editingId: string | null;
   emptyHint: string;
@@ -42,6 +48,7 @@ interface TodoListProps {
 export function TodoList({
   locale,
   todos,
+  draft,
   selectedId,
   editingId,
   emptyHint,
@@ -129,7 +136,7 @@ export function TodoList({
     );
   }
 
-  if (todos.length === 0) {
+  if (todos.length === 0 && !draft) {
     return (
       <div className={emptyCenter} style={emptyStyle}>
         {emptyHint}
@@ -208,19 +215,31 @@ export function TodoList({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {activeSorted.length === 0 ? (
-          <div className={emptyCenter} style={emptyStyle}>
-            {completedSorted.length > 0
-              ? t(locale, "emptyNoActive")
-              : emptyHint}
-          </div>
-        ) : (
+        {activeSorted.length > 0 ? (
           <SortableContext
             items={activeIds}
             strategy={verticalListSortingStrategy}
           >
             {renderRows(activeSorted)}
           </SortableContext>
+        ) : !draft && (
+          <div className={emptyCenter} style={emptyStyle}>
+            {completedSorted.length > 0
+              ? t(locale, "emptyNoActive")
+              : emptyHint}
+          </div>
+        )}
+        {draft && (
+          <div
+            data-tauri-no-drag
+            className="flex min-h-12 items-center py-1 ps-10 pe-2 sm:ps-11 sm:pe-3"
+            style={{
+              borderBottom: "1px solid var(--ln-theme-border-light)",
+              background: "var(--ln-theme-surface-active)",
+            }}
+          >
+            <TodoTextEditor {...draft} label={t(locale, "footerAddTooltip")} />
+          </div>
         )}
       </div>
     </div>

@@ -16,7 +16,10 @@ interface RecurrencePickerState {
 export function useWidgetActions(locale: Locale) {
   const todos = useTodoStore((s) => s.todos);
 
-  const addTodo = useTodoStore((s) => s.addTodo);
+  const draftTodo = useTodoStore((s) => s.draftTodo);
+  const startTodoDraft = useTodoStore((s) => s.startTodoDraft);
+  const updateTodoDraft = useTodoStore((s) => s.updateTodoDraft);
+  const commitTodoDraft = useTodoStore((s) => s.commitTodoDraft);
   const updateTodoText = useTodoStore((s) => s.updateTodoText);
   const deleteTodo = useTodoStore((s) => s.deleteTodo);
   const clearCompletedTodos = useTodoStore((s) => s.clearCompletedTodos);
@@ -53,15 +56,6 @@ export function useWidgetActions(locale: Locale) {
   );
 
   // ── 操作回调 ──
-  const handleAdd = useCallback((dueDate?: number) => {
-    const id = addTodo();
-    setSelectedId(id);
-    setEditingId(id);
-    if (dueDate !== undefined && dueDate > 0) {
-      setTodoDueDate(id, dueDate);
-    }
-  }, [addTodo, setTodoDueDate]);
-
   const handleSelect = useCallback((id: string) => {
     setSelectedId(id);
     setEditingId(id);
@@ -155,6 +149,7 @@ export function useWidgetActions(locale: Locale) {
   return {
     // 数据
     todos,
+    draftTodo,
     completedCount,
     menuTodo,
     // UI 状态
@@ -173,7 +168,9 @@ export function useWidgetActions(locale: Locale) {
     setConfirmClear,
     setConfirmDeleteId,
     // 操作
-    handleAdd,
+    startTodoDraft,
+    updateTodoDraft,
+    commitTodoDraft,
     handleSelect,
     handleContextMenu,
     handleEndEdit,

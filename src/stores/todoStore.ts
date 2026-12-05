@@ -16,6 +16,7 @@ import { computeNextDueDate } from "@/lib/recurrence";
 
 export interface TodoStoreState {
   todos: TodoItem[];
+  draftTodo: { text: string; dueDate: number; saving: boolean } | null;
   /** 最近一次 DB 写入错误信息 */
   lastError: string | null;
   /** 最近一次操作成功提示 */
@@ -25,7 +26,9 @@ export interface TodoStoreState {
 export interface TodoStoreActions {
   init: () => Promise<void>;
   reloadFromDb: () => Promise<void>;
-  addTodo: () => string;
+  startTodoDraft: (dueDate?: number) => void;
+  updateTodoDraft: (text: string) => void;
+  commitTodoDraft: () => void;
   /** 实时更新文本（仅内存，不写 DB） */
   updateTodoText: (id: string, text: string) => void;
   /** 提交编辑（blur / Enter 时调用）：写 DB */
@@ -86,6 +89,7 @@ let reloadSequence = 0;
 export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
   (set, get) => ({
     todos: [],
+    draftTodo: null,
     lastError: null,
     lastSuccess: null,
 
@@ -103,20 +107,39 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
 
     // ── Todo 操作（乐观更新：同步改 state，异步写 DB） ──
 
-    addTodo: () => {
+    startTodoDraft: (dueDate = 0) => {
+      if (!get().draftTodo) {
+        set({ draftTodo: { text: "", dueDate, saving: false } });
+      }
+    },
+
+    updateTodoDraft: (text) => {
+      const draftTodo = get().draftTodo;
+      if (draftTodo && !draftTodo.saving) {
+        set({ draftTodo: { ...draftTodo, text } });
+      }
+    },
+
+    commitTodoDraft: () => {
+      const { draftTodo, todos } = get();
+      if (!draftTodo || draftTodo.saving) return;
+      if (!draftTodo.text.trim()) {
+        set({ draftTodo: null });
+        return;
+      }
+
       const now = Date.now();
-      const id = crypto.randomUUID();
       const item: TodoItem = {
-        id,
-        text: "",
+        id: crypto.randomUUID(),
+        text: draftTodo.text,
         colorId: "none",
         pinned: false,
         completed: false,
         completedTime: 0,
-        sortOrder: nextOrder(get().todos),
+        sortOrder: nextOrder(todos),
         createTime: now,
         updateTime: now,
-        dueDate: 0,
+        dueDate: draftTodo.dueDate,
         reminded: false,
         isRecurring: false,
         recurrenceType: "none",
@@ -124,13 +147,18 @@ export const useTodoStore = create<TodoStoreState & TodoStoreActions>()(
         note: "",
         progress: 0,
       };
-      set((s) => ({ todos: [...s.todos, item] }));
+      set({ draftTodo: { ...draftTodo, saving: true } });
       dbWrite(
-        insertTodo(item),
+        insertTodo(item).then(() => {
+          set((s) => ({
+            draftTodo: null,
+            todos: s.todos.some((todo) => todo.id === item.id) ? s.todos : [...s.todos, item],
+          }));
+          void get().reloadFromDb().catch(console.error);
+        }),
         "addTodo",
-        (msg) => set({ lastError: msg }),
+        (msg) => set({ draftTodo, lastError: msg }),
       );
-      return id;
     },
 
     updateTodoText: (id, text) => {
