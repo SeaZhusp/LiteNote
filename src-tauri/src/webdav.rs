@@ -124,42 +124,6 @@ fn build_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| format!("HTTP 客户端创建失败: {e}"))
 }
 
-/// 确保远端目录存在（逐级 MKCOL）。remote_path 形如 /LiteNote/litenote.json
-fn ensure_remote_dir(client: &reqwest::blocking::Client, base: &str, auth: &reqwest::header::HeaderValue, remote_path: &str) -> Result<(), String> {
-    // 取目录部分：去掉 remote_path 末尾的文件名
-    let dir = match remote_path.trim_start_matches('/').rsplit_once('/') {
-        Some((d, _)) if !d.is_empty() => d.to_string(),
-        _ => return Ok(()), // 没有子目录，无需创建
-    };
-    let base = base.trim_end_matches('/');
-    // 逐级拼接 remote_path 的目录分段并 MKCOL（已存在的目录返回 405/409，忽略）
-    let mut cur = base.to_string();
-    for seg in dir.split('/') {
-        if seg.is_empty() {
-            continue;
-        }
-        cur.push('/');
-        cur.push_str(seg);
-        let mkcol = http::Method::from_bytes(b"MKCOL")
-            .map_err(|e| format!("构造 MKCOL 方法失败: {e}"))?;
-        let resp = client
-            .request(mkcol, &cur)
-            .header(reqwest::header::AUTHORIZATION, auth.clone())
-            .send();
-        match resp {
-            Ok(r) => {
-                let s = r.status();
-                // 201 创建成功；405/409 已存在，可接受；其他错误打印日志
-                if !s.is_success() && s.as_u16() != 405 && s.as_u16() != 409 {
-                    eprintln!("[webdav] MKCOL {} -> {}", cur, s);
-                }
-            }
-            Err(e) => eprintln!("[webdav] MKCOL {} 请求失败: {}", cur, e),
-        }
-    }
-    Ok(())
-}
-
 fn normalize_remote_url(base: &str, remote_path: &str) -> String {
     let base = base.trim_end_matches('/');
     let rp = remote_path.trim_start_matches('/');

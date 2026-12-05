@@ -2,7 +2,7 @@ use quick_xml::{events::Event, Reader};
 use reqwest::{blocking::Response, header, Method, StatusCode, Url};
 use rusqlite::Connection;
 
-use super::{data, ensure_remote_dir, read_remote, v2_path, Remote};
+use super::{data, read_remote, v2_path, Remote};
 use crate::{lists, now_ms, read_setting_string};
 
 pub(super) fn collection_path(document_path: &str) -> String {
@@ -50,19 +50,45 @@ fn expect_success(response: Response, action: &str) -> Result<(), String> {
 }
 
 impl Remote {
-    fn list_replicas(&self, collection: &str) -> Result<Option<Vec<String>>, String> {
+    fn list_collection(&self, collection: &str) -> Result<Response, String> {
         let url = self.url(&format!("{collection}/"))?;
-        let response = self.client.request(Method::from_bytes(b"PROPFIND").unwrap(), url)
+        self.client.request(Method::from_bytes(b"PROPFIND").unwrap(), url)
             .header(header::AUTHORIZATION, self.auth.clone())
             .header("Depth", "1")
             .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
             .body(r#"<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>"#)
-            .send().map_err(|error| format!("读取同步目录失败: {error}"))?;
-        match response.status() {
-            StatusCode::NOT_FOUND => Ok(None),
-            StatusCode::MULTI_STATUS => parse_listing(&response.text().map_err(|error| error.to_string())?).map(Some),
-            status => Err(format!("读取同步目录失败，服务器返回 {status}")),
+            .send().map_err(|error| format!("读取同步目录 {collection} 失败: {error}"))
+    }
+
+    fn list_replicas(&self, collection: &str) -> Result<Vec<String>, String> {
+        let mut response = self.list_collection(collection)?;
+        if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+            self.create_collection(collection)?;
+            // Another device may already have published while we were creating the directory.
+            response = self.list_collection(collection)?;
         }
+        if response.status() != StatusCode::MULTI_STATUS {
+            return Err(format!("读取同步目录 {collection} 失败，服务器返回 {}", response.status()));
+        }
+        parse_listing(&response.text().map_err(|error| format!("读取同步目录响应失败: {error}"))?)
+    }
+
+    fn create_collection(&self, collection: &str) -> Result<(), String> {
+        let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+        let mut path = String::new();
+        for segment in collection.split('/').filter(|segment| !segment.is_empty()) {
+            path.push('/');
+            path.push_str(segment);
+            let response = self.client.request(mkcol.clone(), self.url(&path)?)
+                .header(header::AUTHORIZATION, self.auth.clone())
+                .send().map_err(|error| format!("创建同步目录 {path} 失败: {error}"))?;
+            let status = response.status();
+            // MKCOL returns 405 for an existing resource. The final PROPFIND verifies the directory.
+            if !status.is_success() && status != StatusCode::METHOD_NOT_ALLOWED {
+                return Err(format!("创建同步目录 {path} 失败，服务器返回 {status}"));
+            }
+        }
+        Ok(())
     }
 
     fn url(&self, path: &str) -> Result<Url, String> {
@@ -108,11 +134,11 @@ pub(super) fn sync(
     let listed = remote.list_replicas(&collection)?;
     let mut snapshots = Vec::new();
     let mut own_snapshot = None;
-    for replica in listed.iter().flatten() {
+    for replica in listed {
         let path = format!("{collection}/{replica}.json");
         let response = remote.get(&path)?.ok_or("同步文件在读取期间被移除，请重试")?;
         let snapshot = read_remote(response, data::VERSION)?;
-        if *replica == id {
+        if replica == id {
             own_snapshot = Some(snapshots.len());
         }
         snapshots.push(snapshot);
@@ -128,9 +154,6 @@ pub(super) fn sync(
     let (merged, lists_changed, todos_changed) = data::merge(conn, &snapshots).map_err(lists::db_error)?;
     on_merge(lists_changed, todos_changed);
     if !own_snapshot.is_some_and(|index| merged.same_data(&snapshots[index])) {
-        if listed.is_none() {
-            ensure_remote_dir(&remote.client, &remote.base, &remote.auth, &published)?;
-        }
         remote.publish(&published, &merged)?;
     }
     if import_legacy && read_setting_string(conn, &migrated_key, "") != "1" {
@@ -166,18 +189,22 @@ mod tests {
         let legacy = r#"{"version":2,"updated_at":1,"lists":[{"id":"default","name":"","updated_at":0,"deleted":false,"replacement_id":null}],"todos":[{"id":"legacy","text":"Existing backup","completed":false}]}"#;
         let server = thread::spawn(move || {
             let mut files = BTreeMap::from([("/dav/LiteNote/litenote.v2.json".to_owned(), legacy.to_owned())]);
-            let mut collections = Vec::<String>::new();
+            let mut collections = vec!["/dav/LiteNote".to_owned()];
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let (method, path, destination, body) = request(&mut stream);
                 let (status, response) = match method.as_str() {
                     "END" => break,
+                    "MKCOL" if collections.contains(&path) || path.ends_with("/conflict.sync") =>
+                        ("405 Method Not Allowed", String::new()),
                     "MKCOL" => {
+                        let parent = path.rsplit_once('/').unwrap().0;
+                        assert!(collections.iter().any(|entry| entry == parent));
                         collections.push(path);
                         ("201 Created", String::new())
                     }
                     "PROPFIND" if !collections.contains(&path.trim_end_matches('/').to_owned()) =>
-                        ("404 Not Found", String::new()),
+                        ("409 Conflict", String::new()),
                     "PROPFIND" => {
                         let mut xml = String::from(r#"<D:multistatus xmlns:D="DAV:">"#);
                         for file in files.keys().filter(|file| file.starts_with(&path)) {
@@ -230,6 +257,15 @@ mod tests {
         let ids = tasks.query_map([], |row| row.get::<_, String>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(ids, ["android", "legacy"]);
+        drop(tasks);
+        let conflict = Remote {
+            client: remote.client.clone(),
+            auth: remote.auth.clone(),
+            base: remote.base.clone(),
+            legacy_path: "/LiteNote/conflict.json".into(),
+        };
+        let error = sync(&mut windows, &conflict, false, |_, _| unreachable!()).unwrap_err();
+        assert!(error.contains("/LiteNote/conflict.sync") && error.contains("409 Conflict"));
 
         let mut end = TcpStream::connect(Url::parse(&remote.base).unwrap().socket_addrs(|| None).unwrap()[0]).unwrap();
         end.write_all(b"END / HTTP/1.1\r\n\r\n").unwrap();
