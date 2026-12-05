@@ -617,8 +617,8 @@ fn reminder_action(
         "close" => {
             // 「我知道了」/× 关闭弹窗，标记本轮已提醒
             conn.execute(
-                "UPDATE todos SET reminded = 1, update_time = MAX(?2,update_time+1) WHERE id = ?1",
-                rusqlite::params![todo_id, now_ms()],
+                "UPDATE todos SET reminded = 1 WHERE id = ?1",
+                rusqlite::params![todo_id],
             )
             .map_err(|e| format!("更新失败: {e}"))?;
         }
