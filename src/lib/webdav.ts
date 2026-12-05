@@ -5,14 +5,15 @@ export interface WebdavConfig {
   url: string;
   user: string;
   remotePath: string;
-  /** 解密后的明文密码（用于回填输入框） */
-  pass?: string;
+  hasPassword: boolean;
   lastSync: number;
+  lastError: string;
 }
 
 export interface WebdavStatus {
   enabled: boolean;
   lastSync: number;
+  lastError: string;
 }
 
 /** 保存 WebDAV 配置。密码为空字符串表示不修改已保存的密码。 */
@@ -41,8 +42,8 @@ export async function webdavTest(cfg: {
   return await invoke<string>("webdav_test", { payload: cfg });
 }
 
-/** 立即同步（本地强制覆盖云端，单向上传）。可传入当前输入框的临时配置，成功返回提示文本，失败抛错。 */
-export async function webdavSyncNow(cfg: {
+/** 立即执行与后台同步相同的双向合并。 */
+export async function webdavSyncNow(cfg?: {
   url: string;
   user: string;
   pass: string;

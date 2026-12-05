@@ -1,7 +1,7 @@
 //! WebDAV 同步模块
 //!
 //! 设计：
-//! - 双向同步：清单、待办和删除记录以时间戳合并，写入独立的 v2 文件
+//! - 双向同步：清单、待办和删除记录以时间戳合并，每台设备写入自己的快照
 //! - 提供「手动恢复」：拉取远端 JSON 覆盖本地（由前端在用户确认后调用）
 //! - 坚果云等兼容 WebDAV 的网盘均可使用
 //! - 密码使用 aes-gcm 随机 nonce 加密后存入 settings 表（非明文）
@@ -15,6 +15,7 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use reqwest::{blocking::{Client, Response}, header::{self, HeaderValue}, StatusCode};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 
@@ -35,13 +36,16 @@ const ENC_KEY_SALT: &[u8] = b"litenote-webdav-salt";
 const ENC_NONCE_LEN: usize = 12;
 
 mod data;
+mod replicas;
 
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct WebdavStatus {
     enabled: bool,
     last_sync: i64,
+    last_error: String,
 }
 
 // ──────────────── 加密（密码存储用） ────────────────
@@ -97,7 +101,10 @@ fn decrypt_secret(cipher_b64: &str) -> Result<String, String> {
 
 fn write_setting_string<R: Runtime>(app: &AppHandle<R>, key: &str, value: &str) -> Result<(), String> {
     let db_path = litenote_db_path(app).ok_or_else(|| "无法获取数据库路径".to_string())?;
-    let conn = open_db(&db_path)?;
+    write_setting(&open_db(&db_path)?, key, value)
+}
+
+fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         rusqlite::params![key, value],
@@ -111,6 +118,7 @@ fn write_setting_string<R: Runtime>(app: &AppHandle<R>, key: &str, value: &str) 
 fn build_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         // 坚果云等使用有效 SSL 证书；此处不跳过校验
         .build()
         .map_err(|e| format!("HTTP 客户端创建失败: {e}"))
@@ -171,36 +179,36 @@ struct ConfigOverride {
     remote_path: Option<String>,
 }
 
-fn get_config<R: Runtime>(
-    app: &AppHandle<R>,
+fn get_config(
+    conn: &Connection,
     ov: Option<&ConfigOverride>,
-) -> Result<(String, String, String, String, bool), String> {
-    let enabled = read_setting_bool_app(app, "webdavEnabled", false);
+) -> Result<(String, String, String, String), String> {
+    let enabled = read_setting_bool(conn, "webdavEnabled", false);
     if !enabled {
         return Err("WebDAV 同步未启用".into());
     }
     let url = ov.and_then(|o| o.url.clone()).filter(|s| !s.is_empty())
-        .unwrap_or_else(|| read_setting_string_app(app, "webdavUrl", ""));
+        .unwrap_or_else(|| read_setting_string(conn, "webdavUrl", ""));
     let user = ov.and_then(|o| o.user.clone()).filter(|s| !s.is_empty())
-        .unwrap_or_else(|| read_setting_string_app(app, "webdavUser", ""));
+        .unwrap_or_else(|| read_setting_string(conn, "webdavUser", ""));
     // 优先用传入的明文密码；否则回退已保存（加密）的密码
     let pass = if let Some(p) = ov.and_then(|o| o.pass.clone()).filter(|s| !s.is_empty()) {
         p
     } else {
-        let pass_enc = read_setting_string_app(app, "webdavPass", "");
+        let pass_enc = read_setting_string(conn, "webdavPass", "");
         if pass_enc.is_empty() {
             return Err("WebDAV 配置不完整，请先在设置中填写服务器地址、账号和密码".into());
         }
         decrypt_secret(&pass_enc)?
     };
     let remote_path = ov.and_then(|o| o.remote_path.clone()).filter(|s| !s.is_empty())
-        .unwrap_or_else(|| read_setting_string_app(app, "webdavRemotePath", DEFAULT_REMOTE_PATH));
+        .unwrap_or_else(|| read_setting_string(conn, "webdavRemotePath", DEFAULT_REMOTE_PATH));
 
     if url.is_empty() || user.is_empty() {
         return Err("WebDAV 配置不完整，请先在设置中填写服务器地址、账号和密码".into());
     }
 
-    Ok((url, user, pass, remote_path, enabled))
+    Ok((url, user, pass, remote_path))
 }
 
 fn v2_path(path: &str) -> String {
@@ -218,9 +226,21 @@ struct Remote {
 }
 
 impl Remote {
-    fn new<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>) -> Result<Self, String> {
-        let (base, user, pass, legacy_path, _) = get_config(app, config)?;
-        Ok(Self { client: build_client()?, auth: basic_auth_header(&user, &pass)?, base, legacy_path })
+    fn new(conn: &Connection, config: Option<&ConfigOverride>) -> Result<Self, String> {
+        let (base, user, pass, legacy_path) = get_config(conn, config)?;
+        let url = reqwest::Url::parse(base.trim()).map_err(|_| "WebDAV 服务器地址无效")?;
+        if url.scheme() != "https" || url.host_str().is_none() || url.query().is_some()
+            || url.fragment().is_some() || !url.username().is_empty() || url.password().is_some()
+        {
+            return Err("请输入不含账号、密码或查询参数的 HTTPS WebDAV 地址".into());
+        }
+        if legacy_path.trim_matches('/').is_empty() || legacy_path.contains(['?', '#', '\\'])
+            || legacy_path.chars().any(char::is_control)
+            || legacy_path.split('/').any(|segment| matches!(segment, "." | "..") || segment.contains('%'))
+        {
+            return Err("WebDAV 远端文件路径无效，请输入未转义的文件路径".into());
+        }
+        Ok(Self { client: build_client()?, auth: basic_auth_header(user.trim(), &pass)?, base: url.to_string(), legacy_path })
     }
 
     fn get(&self, path: &str) -> Result<Option<Response>, String> {
@@ -236,24 +256,6 @@ impl Remote {
         Ok(Some(response))
     }
 
-    fn put(
-        &self,
-        path: &str,
-        snapshot: &data::Snapshot,
-        condition: Option<(header::HeaderName, HeaderValue)>,
-    ) -> Result<(), String> {
-        ensure_remote_dir(&self.client, &self.base, &self.auth, path)?;
-        let mut request = self.client.put(normalize_remote_url(&self.base, path))
-            .header(header::AUTHORIZATION, self.auth.clone()).json(snapshot);
-        if let Some((name, value)) = condition {
-            request = request.header(name, value);
-        }
-        let response = request.send().map_err(|e| format!("上传请求失败: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!("上传失败，服务器返回 {}", response.status()));
-        }
-        Ok(())
-    }
 }
 
 fn read_remote(response: Response, version: u32) -> Result<data::Snapshot, String> {
@@ -261,61 +263,53 @@ fn read_remote(response: Response, version: u32) -> Result<data::Snapshot, Strin
     data::Snapshot::parse(&body, version)
 }
 
-fn upload_to_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>) -> Result<(), String> {
+fn sync_database(
+    conn: &mut Connection,
+    config: Option<&ConfigOverride>,
+    import_legacy: bool,
+    on_merge: impl FnOnce(bool, bool),
+) -> Result<(), String> {
     let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
-    let remote = Remote::new(app, config)?;
-    let (snapshot, _, _) = data::merge(&mut lists::db(app)?, None).map_err(lists::db_error)?;
-    remote.put(&v2_path(&remote.legacy_path), &snapshot, None)?;
-    set_last_sync(app, now_ms())
+    let result = Remote::new(conn, config)
+        .and_then(|remote| replicas::sync(conn, &remote, import_legacy, on_merge));
+    let last_error = result.as_ref().err().map(String::as_str).unwrap_or_default();
+    write_setting(conn, "webdavLastError", last_error)?;
+    result
 }
 
-fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
-    let remote = Remote::new(app, None)?;
-    let path = v2_path(&remote.legacy_path);
-    let (download, condition) = match remote.get(&path)? {
-        Some(response) => {
-            let etag = response.headers().get(header::ETAG).cloned();
-            let condition = etag.filter(|value| !value.as_bytes().starts_with(b"W/"))
-                .map(|value| (header::IF_MATCH, value));
-            (Some(read_remote(response, data::VERSION)?), condition)
+fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>) -> Result<(), String> {
+    let result = sync_database(&mut lists::db(app)?, config, cfg!(desktop), |lists_changed, todos_changed| {
+        if lists_changed {
+            widget_windows::schedule_list_refresh(app);
         }
-        None => (None, Some((header::IF_NONE_MATCH, HeaderValue::from_static("*")))),
-    };
-    let (snapshot, lists_changed, todos_changed) =
-        data::merge(&mut lists::db(app)?, download.as_ref()).map_err(lists::db_error)?;
-    if lists_changed {
-        widget_windows::schedule_list_refresh(app);
-    }
-    if todos_changed {
-        lists::notify_todos(app, None);
-    }
-    remote.put(&path, &snapshot, condition)?;
-    set_last_sync(app, now_ms())
+        if todos_changed {
+            lists::notify_todos(app, None);
+        }
+    });
+    notify_settings(app);
+    result
 }
 
 fn download_from_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>, legacy: bool) -> Result<(), String> {
     let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
-    let remote = Remote::new(app, config)?;
+    let mut conn = lists::db(app)?;
+    let remote = Remote::new(&conn, config)?;
     let current = if legacy { None } else { remote.get(&v2_path(&remote.legacy_path))? };
     let snapshot = match current {
         Some(response) => read_remote(response, data::VERSION)?,
         None => read_remote(remote.get(&remote.legacy_path)?.ok_or("找不到云端备份")?, 1)?,
     };
-    data::restore(&mut lists::db(app)?, snapshot).map_err(lists::db_error)?;
+    data::restore(&mut conn, snapshot).map_err(lists::db_error)?;
     widget_windows::schedule_list_refresh(app);
     lists::notify_todos(app, None);
-    set_last_sync(app, now_ms())
+    Ok(())
 }
 
-fn set_last_sync<R: Runtime>(app: &AppHandle<R>, ts: i64) -> Result<(), String> {
-    write_setting_string(app, "webdavLastSync", &ts.to_string())?;
-    // 通知前端更新
+fn notify_settings<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.emit(
         SETTINGS_UPDATED_EVENT,
         serde_json::json!({ "ts": now_ms(), "source": "webdav" }),
     );
-    Ok(())
 }
 
 /// 后台定时双向同步（仅 enabled 时执行）
@@ -323,7 +317,7 @@ fn sync_tick<R: Runtime>(app: &AppHandle<R>) {
     if !read_setting_bool_app(app, "webdavEnabled", false) {
         return;
     }
-    if let Err(e) = sync_to_webdav(app) {
+    if let Err(e) = sync_to_webdav(app, None) {
         eprintln!("[LiteNote] WebDAV 后台同步失败: {e}");
     }
     // set_last_sync 由 sync_to_webdav 内部在成功时调用
@@ -333,11 +327,10 @@ fn sync_tick<R: Runtime>(app: &AppHandle<R>) {
 pub fn start_webdav_sync_poll<R: Runtime>(app: &AppHandle<R>) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        // 启动 10 秒后首轮检查
+        // Give the database and frontend time to start before importing any changes.
         tokio::time::sleep(Duration::from_secs(10)).await;
 
         let mut interval = tokio::time::interval(Duration::from_secs(SYNC_POLL_INTERVAL_SECS));
-        interval.tick().await; // 跳过首个即时 tick
 
         loop {
             interval.tick().await;
@@ -399,7 +392,7 @@ pub async fn webdav_set_config(app: AppHandle, config: WebdavConfigPayload) -> R
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
-/// 获取当前配置（密码解密后以明文返回，方便前端回填输入框）
+/// 获取当前配置。保留已保存密码时，前端留空即可。
 #[tauri::command]
 pub async fn webdav_get_config(app: AppHandle) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -410,12 +403,6 @@ pub async fn webdav_get_config(app: AppHandle) -> Result<serde_json::Value, Stri
         let user = read_setting_string(&conn, "webdavUser", "");
         let remote_path = read_setting_string(&conn, "webdavRemotePath", DEFAULT_REMOTE_PATH);
         let pass_enc = read_setting_string(&conn, "webdavPass", "");
-        // 解密容错：损坏的密文返回空，不阻断获取配置
-        let pass = if pass_enc.is_empty() {
-            String::new()
-        } else {
-            decrypt_secret(&pass_enc).unwrap_or_default()
-        };
         let last_sync: i64 = read_setting_string(&conn, "webdavLastSync", "0")
             .parse()
             .unwrap_or(0);
@@ -425,8 +412,9 @@ pub async fn webdav_get_config(app: AppHandle) -> Result<serde_json::Value, Stri
             "url": url,
             "user": user,
             "remotePath": remote_path,
-            "pass": pass,
+            "hasPassword": !pass_enc.is_empty(),
             "lastSync": last_sync,
+            "lastError": read_setting_string(&conn, "webdavLastError", ""),
         }))
     })
     .await
@@ -462,7 +450,7 @@ pub async fn webdav_test(app: AppHandle, payload: WebdavTestPayload) -> Result<S
         }
         let client = build_client()?;
         let auth = basic_auth_header(&user, &pass)?;
-        let root = url.trim_end_matches('/').to_string();
+        let root = format!("{}/", url.trim_end_matches('/'));
         eprintln!("[webdav] test: PROPFIND {}", root);
         let propfind = http::Method::from_bytes(b"PROPFIND")
             .map_err(|e| format!("构造 PROPFIND 方法失败: {e}"))?;
@@ -483,7 +471,7 @@ pub async fn webdav_test(app: AppHandle, payload: WebdavTestPayload) -> Result<S
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
-/// 立即同步（本地强制覆盖云端，单向上传）。
+/// 立即执行一次与自动同步相同的双向合并。
 /// 可传入当前输入框的临时配置覆盖已保存配置。
 #[tauri::command]
 pub async fn webdav_sync_now(app: AppHandle, payload: Option<WebdavTestPayload>) -> Result<String, String> {
@@ -493,9 +481,9 @@ pub async fn webdav_sync_now(app: AppHandle, payload: Option<WebdavTestPayload>)
         pass: Some(p.pass),
         remote_path: p.remote_path,
     });
-    tauri::async_runtime::spawn_blocking(move || match upload_to_webdav(&app, ov.as_ref()) {
-        Ok(_) => Ok("已覆盖云端".into()),
-        Err(e) => Err(e),
+    tauri::async_runtime::spawn_blocking(move || {
+        sync_to_webdav(&app, ov.as_ref())?;
+        Ok("同步成功".into())
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -530,6 +518,7 @@ pub async fn webdav_status(app: AppHandle) -> Result<WebdavStatus, String> {
         Ok(WebdavStatus {
             enabled,
             last_sync,
+            last_error: read_setting_string(&conn, "webdavLastError", ""),
         })
     })
     .await

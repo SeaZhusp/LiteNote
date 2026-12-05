@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Locale, LocaleMode } from "@/i18n";
 import type { MessageKey } from "@/i18n/messages";
 import { t } from "@/i18n";
-import type { ThemeId } from "@/lib/db";
+import { flushTodoWrites, type ThemeId } from "@/lib/db";
 import { useSettingsStore } from "@/stores/settingsStore";
-import { webdavGetConfig, webdavSetConfig, webdavTest, webdavSyncNow, webdavRestore } from "@/lib/webdav";
+import { webdavGetConfig, webdavSetConfig, webdavTest, webdavSyncNow, webdavRestore, webdavStatus } from "@/lib/webdav";
 
 interface SettingsModalProps {
   open: boolean;
@@ -529,6 +530,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
   const [pass, setPass] = useState("");
   const [remotePath, setRemotePath] = useState("/LiteNote/litenote.json");
   const [lastSync, setLastSync] = useState(0);
+  const [lastError, setLastError] = useState("");
   const [busy, setBusy] = useState<"" | "test" | "sync">("");
   const [status, setStatus] = useState<string>("");
 
@@ -539,15 +541,29 @@ function SyncSettings({ locale }: { locale: Locale }) {
       setUrl(cfg.url);
       setUser(cfg.user);
       setRemotePath(cfg.remotePath || "/LiteNote/litenote.json");
-      setPass(cfg.pass || "");
       setLastSync(cfg.lastSync);
+      setLastError(cfg.lastError);
     } catch (e) {
       setStatus(String(e));
     }
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
+    let mounted = true;
+    const stop = listen<{ source?: string }>("litenote-settings-updated", ({ payload }) => {
+      if (payload.source !== "webdav") return;
+      void webdavStatus().then((sync) => {
+        if (mounted) {
+          setLastSync(sync.lastSync);
+          setLastError(sync.lastError);
+        }
+      }).catch(console.error);
+    });
+    return () => {
+      mounted = false;
+      void stop.then((unlisten) => unlisten()).catch(console.error);
+    };
   }, [load]);
 
   const save = useCallback(async () => {
@@ -596,20 +612,14 @@ function SyncSettings({ locale }: { locale: Locale }) {
   };
 
   const onSync = async () => {
-    if (!window.confirm(mk("syncNowConfirm"))) return;
     setBusy("sync");
     setStatus(mk("syncSyncing"));
     try {
-      // 先保存当前配置（确保最新值入库），再带上当前输入框值同步，避免依赖不完整的已存配置
       await save();
-      const msg = await webdavSyncNow({
-        url,
-        user,
-        pass,
-        remotePath,
-      });
-      setStatus(msg);
-      load();
+      await flushTodoWrites();
+      await webdavSyncNow();
+      setStatus(mk("syncStatusOk"));
+      await load();
     } catch (e) {
       setStatus(mk("syncStatusError").replace("{msg}", String(e)));
     } finally {
@@ -734,7 +744,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
             onChange={(e) => setRemotePath(e.target.value)}
           />
           <span className="text-[10px] [overflow-wrap:anywhere]" style={{ color: "var(--ln-theme-text-muted)" }}>
-            {t(locale, "syncRemotePathHint", { path: (remotePath.trim() || "/LiteNote/litenote.json").replace(/\.json$/, "") + ".v2.json" })}
+            {t(locale, "syncRemotePathHint", { path: (remotePath.trim() || "/LiteNote/litenote.json").replace(/\.json$/, "") + ".sync/" })}
           </span>
         </div>
 
@@ -781,6 +791,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
 
       <div className="pt-1 text-xs space-y-1" style={{ color: "var(--ln-theme-text-muted)" }}>
         <div>{mk("syncLast")}{formatSyncTime(lastSync, mk("syncNever"))}</div>
+        {!status && lastError && <div role="status">{mk("syncStatusError").replace("{msg}", lastError)}</div>}
         {status && <div style={{ color: "var(--ln-theme-text)" }}>{status}</div>}
       </div>
     </div>

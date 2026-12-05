@@ -8,7 +8,7 @@ pub(crate) const DEFAULT_ID: &str = "default";
 pub(crate) const LISTS_EVENT: &str = "litenote-lists-updated";
 pub(crate) const TODOS_EVENT: &str = "litenote-todos-updated";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct TodoList {
     pub id: String,
     pub name: String,
@@ -113,7 +113,9 @@ pub(crate) fn upsert_list(conn: &Connection, list: &TodoList) -> rusqlite::Resul
          ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at,
            deleted=excluded.deleted,replacement_id=excluded.replacement_id
          WHERE excluded.updated_at > lists.updated_at
-           OR (excluded.updated_at = lists.updated_at AND excluded.deleted > lists.deleted)",
+           OR (excluded.updated_at = lists.updated_at AND
+               (excluded.deleted, excluded.name, COALESCE(excluded.replacement_id, '')) >
+               (lists.deleted, lists.name, COALESCE(lists.replacement_id, '')))",
         params![
             list.id,
             list.name,
