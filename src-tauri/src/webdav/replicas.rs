@@ -19,9 +19,11 @@ fn parse_listing(body: &str) -> Result<Vec<String>, String> {
     let mut reader = Reader::from_str(body);
     let mut replicas = Vec::new();
     let mut multistatus = false;
+    let mut complete = false;
     loop {
         match reader.read_event().map_err(|error| format!("无法解析同步目录: {error}"))? {
             Event::Start(tag) if tag.local_name().as_ref() == b"multistatus" => multistatus = true,
+            Event::End(tag) if tag.local_name().as_ref() == b"multistatus" => complete = true,
             Event::Start(tag) if tag.local_name().as_ref() == b"href" && multistatus => {
                 let href = reader.read_text(tag.name()).map_err(|error| format!("无法读取同步文件路径: {error}"))?;
                 if let Some(id) = href.rsplit('/').next().and_then(replica_name) {
@@ -32,7 +34,7 @@ fn parse_listing(body: &str) -> Result<Vec<String>, String> {
             _ => {}
         }
     }
-    if !multistatus {
+    if !multistatus || !complete {
         return Err("服务器未返回 WebDAV 同步目录".into());
     }
     replicas.sort_unstable();
@@ -140,6 +142,7 @@ pub(super) fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, thread};
 
     #[test]
     fn discovers_only_published_replica_files() {
@@ -153,5 +156,111 @@ mod tests {
         </D:multistatus>"#);
         assert_eq!(parse_listing(&xml).unwrap(), [a, b]);
         assert!(parse_listing("<html>permission denied</html>").is_err());
+        assert!(parse_listing(r#"<D:multistatus xmlns:D="DAV:">"#).is_err());
+    }
+
+    #[test]
+    fn two_devices_publish_independently_and_merge_a_deletion() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/dav", listener.local_addr().unwrap());
+        let legacy = r#"{"version":2,"updated_at":1,"lists":[{"id":"default","name":"","updated_at":0,"deleted":false,"replacement_id":null}],"todos":[{"id":"legacy","text":"Existing backup","completed":false}]}"#;
+        let server = thread::spawn(move || {
+            let mut files = BTreeMap::from([("/dav/LiteNote/litenote.v2.json".to_owned(), legacy.to_owned())]);
+            let mut collections = Vec::<String>::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (method, path, destination, body) = request(&mut stream);
+                let (status, response) = match method.as_str() {
+                    "END" => break,
+                    "MKCOL" => {
+                        collections.push(path);
+                        ("201 Created", String::new())
+                    }
+                    "PROPFIND" if !collections.contains(&path.trim_end_matches('/').to_owned()) =>
+                        ("404 Not Found", String::new()),
+                    "PROPFIND" => {
+                        let mut xml = String::from(r#"<D:multistatus xmlns:D="DAV:">"#);
+                        for file in files.keys().filter(|file| file.starts_with(&path)) {
+                            xml.push_str(&format!("<D:response><D:href>{file}</D:href></D:response>"));
+                        }
+                        xml.push_str("</D:multistatus>");
+                        ("207 Multi-Status", xml)
+                    }
+                    "GET" => files.get(&path).cloned().map(|body| ("200 OK", body))
+                        .unwrap_or(("404 Not Found", String::new())),
+                    "PUT" => {
+                        assert!(path.ends_with(".pending"));
+                        files.insert(path, body);
+                        ("201 Created", String::new())
+                    }
+                    "MOVE" => {
+                        let snapshot = files.remove(&path).unwrap();
+                        files.insert(Url::parse(&destination).unwrap().path().into(), snapshot);
+                        ("201 Created", String::new())
+                    }
+                    _ => panic!("Unexpected WebDAV method: {method}"),
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+            files
+        });
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let remote = Remote {
+            client,
+            auth: header::HeaderValue::from_static("Basic dGVzdDp0ZXN0"),
+            base,
+            legacy_path: "/LiteNote/litenote.json".into(),
+        };
+        let mut windows = Connection::open_in_memory().unwrap();
+        let mut android = Connection::open_in_memory().unwrap();
+        lists::migrate(&mut windows).unwrap();
+        lists::migrate(&mut android).unwrap();
+        windows.execute("INSERT INTO todos (id,text) VALUES ('win','Windows')", []).unwrap();
+        android.execute("INSERT INTO todos (id,text) VALUES ('android','Android')", []).unwrap();
+        sync(&mut windows, &remote, true, |_, _| {}).unwrap();
+        sync(&mut android, &remote, false, |_, _| {}).unwrap();
+        sync(&mut windows, &remote, false, |_, _| {}).unwrap();
+        android.execute("DELETE FROM todos WHERE id='win'", []).unwrap();
+        sync(&mut android, &remote, false, |_, _| {}).unwrap();
+        sync(&mut windows, &remote, false, |_, _| {}).unwrap();
+        let (win, _, _) = data::merge(&mut windows, None).unwrap();
+        let (phone, _, _) = data::merge(&mut android, None).unwrap();
+        assert!(win.same_data(&phone));
+        let mut tasks = windows.prepare("SELECT id FROM todos ORDER BY id").unwrap();
+        let ids = tasks.query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(ids, ["android", "legacy"]);
+
+        let mut end = TcpStream::connect(Url::parse(&remote.base).unwrap().socket_addrs(|| None).unwrap()[0]).unwrap();
+        end.write_all(b"END / HTTP/1.1\r\n\r\n").unwrap();
+        let cloud = server.join().unwrap();
+        assert_eq!(cloud.len(), 3);
+        assert_eq!(cloud["/dav/LiteNote/litenote.v2.json"], legacy);
+    }
+
+    fn request(stream: &mut TcpStream) -> (String, String, String, String) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut request_line = line.split_whitespace();
+        let method = request_line.next().unwrap().to_owned();
+        let path = request_line.next().unwrap().to_owned();
+        let mut length = 0;
+        let mut destination = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            } else if name.eq_ignore_ascii_case("destination") {
+                destination = value.trim().to_owned();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (method, path, destination, String::from_utf8(body).unwrap())
     }
 }
