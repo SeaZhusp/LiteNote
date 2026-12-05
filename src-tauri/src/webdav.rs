@@ -6,7 +6,7 @@
 //! - 坚果云等兼容 WebDAV 的网盘均可使用
 //! - 密码使用 aes-gcm 随机 nonce 加密后存入 settings 表（非明文）
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use aes_gcm::{
@@ -17,7 +17,11 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use reqwest::{blocking::{Client, Response}, header::{self, HeaderValue}, StatusCode};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tokio::{
+    sync::watch,
+    time::{timeout_at, Instant},
+};
 
 use crate::{
     lists, litenote_db_path, now_ms, open_db, read_setting_bool, read_setting_bool_app, read_setting_string,
@@ -29,6 +33,8 @@ const DEFAULT_REMOTE_PATH: &str = "/LiteNote/litenote.json";
 
 /// 后台定时同步间隔（秒）
 const SYNC_POLL_INTERVAL_SECS: u64 = 300;
+const WRITE_SYNC_DELAY: Duration = Duration::from_millis(800);
+const FOCUS_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// 简单加密密钥派生：基于固定 salt + 应用标识（设备级弱密钥，仅防明文泄漏）
 const ENC_KEY_SALT: &[u8] = b"litenote-webdav-salt";
@@ -38,7 +44,55 @@ const ENC_NONCE_LEN: usize = 12;
 mod data;
 mod replicas;
 
-static SYNC_LOCK: Mutex<()> = Mutex::new(());
+#[derive(Clone, Copy)]
+enum SyncTrigger {
+    Regular,
+    WindowFocus,
+}
+
+pub(crate) struct SyncState {
+    writes: watch::Sender<Instant>,
+    last_attempt: Mutex<Instant>,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            writes: watch::channel(now).0,
+            last_attempt: Mutex::new(now),
+        }
+    }
+}
+
+impl SyncState {
+    fn begin(&self, trigger: SyncTrigger) -> Result<Option<MutexGuard<'_, Instant>>, String> {
+        let mut last_attempt = match trigger {
+            SyncTrigger::Regular => self.last_attempt.lock().map_err(|_| "同步任务锁不可用")?,
+            SyncTrigger::WindowFocus => match self.last_attempt.try_lock() {
+                Ok(guard) if guard.elapsed() >= FOCUS_SYNC_COOLDOWN => guard,
+                Ok(_) | Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Poisoned(_)) => return Err("同步任务锁不可用".into()),
+            },
+        };
+        *last_attempt = Instant::now();
+        Ok(Some(last_attempt))
+    }
+}
+
+/// Called only after local data has been committed.
+pub(crate) fn queue_sync_after_write<R: Runtime>(app: &AppHandle<R>) {
+    if cfg!(target_os = "windows") {
+        app.state::<SyncState>()
+            .writes
+            .send_modify(|deadline| *deadline = Instant::now() + WRITE_SYNC_DELAY);
+    }
+}
+
+#[tauri::command]
+pub fn webdav_queue_sync(app: AppHandle) {
+    queue_sync_after_write(&app);
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -233,7 +287,6 @@ fn sync_database(
     import_legacy: bool,
     on_merge: impl FnOnce(bool, bool),
 ) -> Result<(), String> {
-    let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
     let result = Remote::new(conn, config)
         .and_then(|remote| replicas::sync(conn, &remote, import_legacy, on_merge));
     let last_error = result.as_ref().err().map(String::as_str).unwrap_or_default();
@@ -241,7 +294,11 @@ fn sync_database(
     result
 }
 
-fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>) -> Result<(), String> {
+fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>, trigger: SyncTrigger) -> Result<(), String> {
+    let state = app.state::<SyncState>();
+    let Some(attempt) = state.begin(trigger)? else {
+        return Ok(());
+    };
     let result = sync_database(&mut lists::db(app)?, config, cfg!(desktop), |lists_changed, todos_changed| {
         if lists_changed {
             widget_windows::schedule_list_refresh(app);
@@ -250,12 +307,14 @@ fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride
             lists::notify_todos(app, None);
         }
     });
+    drop(attempt);
     notify_settings(app);
     result
 }
 
 fn download_from_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride>, legacy: bool) -> Result<(), String> {
-    let _guard = SYNC_LOCK.lock().map_err(|_| "同步任务锁不可用")?;
+    let state = app.state::<SyncState>();
+    let _attempt = state.begin(SyncTrigger::Regular)?;
     let mut conn = lists::db(app)?;
     let remote = Remote::new(&conn, config)?;
     let current = if legacy { None } else { remote.get(&v2_path(&remote.legacy_path))? };
@@ -276,39 +335,111 @@ fn notify_settings<R: Runtime>(app: &AppHandle<R>) {
     );
 }
 
-/// 后台定时双向同步（仅 enabled 时执行）
-fn sync_tick<R: Runtime>(app: &AppHandle<R>) {
+/// 后台双向同步（仅 enabled 时执行）
+fn sync_tick<R: Runtime>(app: &AppHandle<R>, trigger: SyncTrigger) {
     if !read_setting_bool_app(app, "webdavEnabled", false) {
         return;
     }
-    if let Err(e) = sync_to_webdav(app, None) {
+    if let Err(e) = sync_to_webdav(app, None, trigger) {
         eprintln!("[LiteNote] WebDAV 后台同步失败: {e}");
     }
     // set_last_sync 由 sync_to_webdav 内部在成功时调用
 }
 
-/// 启动 Rust 端后台同步轮询（异步运行时内循环，仅在启用时执行同步）
+#[cfg(target_os = "windows")]
+pub(crate) fn sync_on_window_focus<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || sync_tick(&handle, SyncTrigger::WindowFocus));
+}
+
+async fn wait_for_sync(writes: &mut watch::Receiver<Instant>, next_poll: Instant) -> bool {
+    let mut deadline = next_poll;
+    while deadline > Instant::now() {
+        match timeout_at(deadline, writes.changed()).await {
+            Ok(Ok(())) => deadline = next_poll.min(*writes.borrow_and_update()),
+            Ok(Err(_)) => return false,
+            Err(_) => break,
+        }
+    }
+
+    // A write already committed when the timer fires can join this sync.
+    let _ = writes.borrow_and_update();
+    true
+}
+
+/// Run periodic and post-write syncs on one worker. Writes committed while it
+/// is busy stay pending for the next pass.
 pub fn start_webdav_sync_poll<R: Runtime>(app: &AppHandle<R>) {
     let handle = app.clone();
+    let mut writes = app.state::<SyncState>().writes.subscribe();
     tauri::async_runtime::spawn(async move {
-        // Give the database and frontend time to start before importing any changes.
-        tokio::time::sleep(Duration::from_secs(10)).await;
-
-        let mut interval = tokio::time::interval(Duration::from_secs(SYNC_POLL_INTERVAL_SECS));
-
-        loop {
-            interval.tick().await;
-            // 仅在启用时执行；禁用时空转跳过（无网络/IO 开销）
-            if !read_setting_bool_app(&handle, "webdavEnabled", false) {
-                continue;
+        let mut next_poll = Instant::now() + Duration::from_secs(10);
+        while wait_for_sync(&mut writes, next_poll).await {
+            let now = Instant::now();
+            if now >= next_poll {
+                next_poll = now + Duration::from_secs(SYNC_POLL_INTERVAL_SECS);
             }
             let handle = handle.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                sync_tick(&handle);
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || sync_tick(&handle, SyncTrigger::Regular)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    use tokio::time::sleep;
+
+    #[test]
+    fn focus_sync_skips_recent_and_in_flight_attempts() {
+        let state = SyncState::default();
+        assert!(state.begin(SyncTrigger::WindowFocus).unwrap().is_none());
+
+        let mut running = state.begin(SyncTrigger::Regular).unwrap().unwrap();
+        *running = Instant::now() - FOCUS_SYNC_COOLDOWN;
+        assert!(state.begin(SyncTrigger::WindowFocus).unwrap().is_none());
+        drop(running);
+
+        assert!(state.begin(SyncTrigger::WindowFocus).unwrap().is_some());
+        assert!(state.begin(SyncTrigger::WindowFocus).unwrap().is_none());
+        assert!(state.begin(SyncTrigger::Regular).unwrap().is_some());
+    }
+
+    #[test]
+    fn coalesces_consecutive_writes_and_keeps_writes_received_during_sync() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let start = Instant::now();
+                let next_poll = start + Duration::from_secs(10);
+                let (changes, mut writes) = watch::channel(start);
+                changes.send_replace(start + WRITE_SYNC_DELAY);
+
+                let more_changes = changes.clone();
+                let second_write = Duration::from_millis(400);
+                tokio::spawn(async move {
+                    sleep(second_write).await;
+                    more_changes.send_replace(Instant::now() + WRITE_SYNC_DELAY);
+                });
+                assert!(wait_for_sync(&mut writes, next_poll).await);
+                assert!(Instant::now() >= start + second_write + WRITE_SYNC_DELAY);
+                assert!(Instant::now() < next_poll);
+
+                let next_write = Instant::now() + WRITE_SYNC_DELAY;
+                changes.send_replace(next_write);
+                // The worker does not listen for writes until its current sync finishes.
+                sleep(WRITE_SYNC_DELAY + Duration::from_millis(50)).await;
+                assert!(wait_for_sync(&mut writes, next_poll).await);
+                assert!(Instant::now() < next_poll);
+
+                // With all writes consumed, the periodic pull still runs.
+                assert!(wait_for_sync(&mut writes, next_poll).await);
+                assert!(Instant::now() >= next_poll);
+            });
+    }
 }
 
 // ──────────────── Tauri Commands ────────────────
@@ -446,7 +577,7 @@ pub async fn webdav_sync_now(app: AppHandle, payload: Option<WebdavTestPayload>)
         remote_path: p.remote_path,
     });
     tauri::async_runtime::spawn_blocking(move || {
-        sync_to_webdav(&app, ov.as_ref())?;
+        sync_to_webdav(&app, ov.as_ref(), SyncTrigger::Regular)?;
         Ok("同步成功".into())
     })
     .await

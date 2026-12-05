@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
 import type { TodoItem } from "@/types/todo";
 import type { LocaleMode } from "@/i18n";
@@ -10,10 +11,14 @@ export const db = Database.get(DB_NAME);
 
 let pendingTodoWrite: Promise<unknown> = Promise.resolve();
 
-function writeTodo(operation: () => Promise<unknown>): Promise<void> {
+function writeTodo(operation: () => ReturnType<typeof db.execute>): Promise<void> {
   const write = pendingTodoWrite.then(operation);
   pendingTodoWrite = write.catch(() => {});
-  return write.then(() => {});
+  return write.then(({ rowsAffected }) => {
+    if (rowsAffected > 0) {
+      void invoke("webdav_queue_sync").catch(console.error);
+    }
+  });
 }
 
 export function flushTodoWrites(): Promise<unknown> {
@@ -154,6 +159,7 @@ export function insertTodo(item: TodoItem): Promise<void> {
       ],
     );
     if (result.rowsAffected === 0) throw new Error("List is no longer available");
+    return result;
   });
 }
 
