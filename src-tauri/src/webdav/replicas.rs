@@ -95,18 +95,28 @@ impl Remote {
         Url::parse(&super::normalize_remote_url(&self.base, path)).map_err(|_| "WebDAV 文件路径无效".into())
     }
 
-    fn publish(&self, path: &str, snapshot: &data::Snapshot) -> Result<(), String> {
-        let destination = self.url(path)?;
-        let pending = self.url(&format!("{path}.pending"))?;
-        let response = self.client.put(pending.clone())
+    fn put_snapshot(&self, url: Url, snapshot: &data::Snapshot) -> Result<(), String> {
+        let response = self.client.put(url)
             .header(header::AUTHORIZATION, self.auth.clone())
             .json(snapshot).send().map_err(|error| format!("上传同步快照失败: {error}"))?;
-        expect_success(response, "上传同步快照")?;
+        expect_success(response, "上传同步快照")
+    }
+
+    fn publish(&self, path: &str, snapshot: &data::Snapshot, already_exists: bool) -> Result<(), String> {
+        let destination = self.url(path)?;
+        // Some WebDAV servers refuse MOVE onto an existing file even with Overwrite enabled.
+        // The existing destination was read as this device's own snapshot before merging.
+        if already_exists {
+            return self.put_snapshot(destination, snapshot);
+        }
+
+        let pending = self.url(&format!("{path}.pending"))?;
+        self.put_snapshot(pending.clone(), snapshot)?;
 
         let response = self.client.request(Method::from_bytes(b"MOVE").unwrap(), pending)
             .header(header::AUTHORIZATION, self.auth.clone())
             .header("Destination", destination.as_str())
-            .header("Overwrite", "T")
+            .header("Overwrite", "F")
             .send().map_err(|error| format!("发布同步快照失败: {error}"))?;
         expect_success(response, "发布同步快照")
     }
@@ -154,7 +164,7 @@ pub(super) fn sync(
     let (merged, lists_changed, todos_changed) = data::merge(conn, &snapshots).map_err(lists::db_error)?;
     on_merge(lists_changed, todos_changed);
     if !own_snapshot.is_some_and(|index| merged.same_data(&snapshots[index])) {
-        remote.publish(&published, &merged)?;
+        remote.publish(&published, &merged, own_snapshot.is_some())?;
     }
     if import_legacy && read_setting_string(conn, &migrated_key, "") != "1" {
         super::write_setting(conn, &migrated_key, "1")?;
@@ -215,15 +225,24 @@ mod tests {
                     }
                     "GET" => files.get(&path).cloned().map(|body| ("200 OK", body))
                         .unwrap_or(("404 Not Found", String::new())),
-                    "PUT" => {
-                        assert!(path.ends_with(".pending"));
+                    "PUT" if path.ends_with(".pending") => {
                         files.insert(path, body);
                         ("201 Created", String::new())
                     }
+                    "PUT" => {
+                        let previous = files.get_mut(&path).expect("Only an existing snapshot may be updated directly");
+                        *previous = body;
+                        ("204 No Content", String::new())
+                    }
                     "MOVE" => {
-                        let snapshot = files.remove(&path).unwrap();
-                        files.insert(Url::parse(&destination).unwrap().path().into(), snapshot);
-                        ("201 Created", String::new())
+                        let target = Url::parse(&destination).unwrap().path().to_owned();
+                        if files.contains_key(&target) {
+                            ("409 Conflict", String::new())
+                        } else {
+                            let snapshot = files.remove(&path).unwrap();
+                            files.insert(target, snapshot);
+                            ("201 Created", String::new())
+                        }
                     }
                     _ => panic!("Unexpected WebDAV method: {method}"),
                 };
