@@ -184,8 +184,14 @@ fn display<R: Runtime>(
 }
 
 fn show<R: Runtime>(app: &AppHandle<R>, id: &str, cascade: bool) -> Result<(), String> {
-    display(app, &get_list(app, id)?, true, cascade)?;
-    set_widget_bool(app, id, "widgetVisible", true)
+    let list = get_list(app, id)?;
+    display(app, &list, true, cascade)?;
+    set_widget_bool(app, id, "widgetVisible", true)?;
+    if list.visibility.is_some_and(|state| state.hidden) {
+        lists::set_hidden(&lists::db(app)?, id, false)?;
+        webdav::queue_sync_after_write(app);
+    }
+    Ok(())
 }
 
 pub(crate) fn restore_visible<R: Runtime>(
@@ -198,11 +204,11 @@ pub(crate) fn restore_visible<R: Runtime>(
         .into_iter()
         .filter(|list| {
             !list.deleted
-                && read_setting_bool(
+                && list.visibility.map(|state| !state.hidden).unwrap_or_else(|| read_setting_bool(
                     &conn,
                     &window_key(&list.id, "widgetVisible"),
                     list.id == DEFAULT_ID,
-                )
+                ))
         })
         .collect();
     if visible.is_empty() && fallback {
@@ -255,6 +261,8 @@ fn hide<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
     app.save_window_state(window_persist_flags())
         .map_err(|e| e.to_string())?;
     window.hide().map_err(|e| e.to_string())?;
+    lists::set_hidden(&lists::db(app)?, id, true)?;
+    webdav::queue_sync_after_write(app);
     let _ = rebuild_tray(app);
     set_widget_bool(app, id, "widgetVisible", false)
 }
@@ -466,6 +474,27 @@ pub(crate) fn schedule_list_refresh<R: Runtime>(app: &AppHandle<R>) {
         if let Err(error) = refresh_lists(&handle) {
             eprintln!("[LiteNote] 更新清单窗口失败: {error}");
         }
+    });
+}
+
+pub(crate) fn schedule_visibility_refresh<R: Runtime>(app: &AppHandle<R>, changed_ids: Vec<String>) {
+    if changed_ids.is_empty() {
+        return;
+    }
+    schedule_action(app, move |app| {
+        let lists = lists::read_lists(&lists::db(app)?).map_err(lists::db_error)?;
+        for list in lists.iter().filter(|list| !list.deleted && changed_ids.contains(&list.id)) {
+            let Some(state) = list.visibility else { continue };
+            let window = app.get_webview_window(&label(&list.id));
+            if state.hidden {
+                if let Some(window) = window {
+                    window.hide().map_err(|error| error.to_string())?;
+                }
+            } else if !window.is_some_and(|window| window.is_visible().unwrap_or(false)) {
+                display(app, list, false, false)?;
+            }
+        }
+        rebuild_tray(app)
     });
 }
 

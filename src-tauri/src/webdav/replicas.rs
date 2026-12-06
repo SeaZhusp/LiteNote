@@ -136,7 +136,7 @@ pub(super) fn sync(
     conn: &mut Connection,
     remote: &Remote,
     import_legacy: bool,
-    on_merge: impl FnOnce(bool, bool),
+    on_merge: impl FnOnce(bool, bool, Vec<String>),
 ) -> Result<(), String> {
     let id = device_id(conn)?;
     let collection = collection_path(&remote.legacy_path);
@@ -161,8 +161,8 @@ pub(super) fn sync(
         }
     }
 
-    let (merged, lists_changed, todos_changed) = data::merge(conn, &snapshots).map_err(lists::db_error)?;
-    on_merge(lists_changed, todos_changed);
+    let (merged, lists_changed, todos_changed, visibility) = data::merge(conn, &snapshots).map_err(lists::db_error)?;
+    on_merge(lists_changed, todos_changed, visibility);
     if !own_snapshot.is_some_and(|index| merged.same_data(&snapshots[index])) {
         remote.publish(&published, &merged, own_snapshot.is_some())?;
     }
@@ -263,14 +263,28 @@ mod tests {
         lists::migrate(&mut android).unwrap();
         windows.execute("INSERT INTO todos (id,text) VALUES ('win','Windows')", []).unwrap();
         android.execute("INSERT INTO todos (id,text) VALUES ('android','Android')", []).unwrap();
-        sync(&mut windows, &remote, true, |_, _| {}).unwrap();
-        sync(&mut android, &remote, false, |_, _| {}).unwrap();
-        sync(&mut windows, &remote, false, |_, _| {}).unwrap();
+        sync(&mut windows, &remote, true, |_, _, _| {}).unwrap();
+        sync(&mut android, &remote, false, |_, _, _| {}).unwrap();
+        sync(&mut windows, &remote, false, |_, _, _| {}).unwrap();
+        lists::set_hidden(&android, lists::DEFAULT_ID, true).unwrap();
+        sync(&mut android, &remote, false, |_, _, _| {}).unwrap();
+        sync(&mut windows, &remote, false, |lists, todos, visibility| {
+            assert!(lists);
+            assert!(!todos);
+            assert_eq!(visibility, [crate::lists::DEFAULT_ID]);
+        }).unwrap();
+        assert!(lists::read_lists(&windows).unwrap()[0].visibility.unwrap().hidden);
+        lists::set_hidden(&windows, lists::DEFAULT_ID, false).unwrap();
+        sync(&mut windows, &remote, false, |_, _, _| {}).unwrap();
+        sync(&mut android, &remote, false, |_, _, visibility| {
+            assert_eq!(visibility, [crate::lists::DEFAULT_ID]);
+        }).unwrap();
+        assert!(!lists::read_lists(&android).unwrap()[0].visibility.unwrap().hidden);
         android.execute("DELETE FROM todos WHERE id='win'", []).unwrap();
-        sync(&mut android, &remote, false, |_, _| {}).unwrap();
-        sync(&mut windows, &remote, false, |_, _| {}).unwrap();
-        let (win, _, _) = data::merge(&mut windows, None).unwrap();
-        let (phone, _, _) = data::merge(&mut android, None).unwrap();
+        sync(&mut android, &remote, false, |_, _, _| {}).unwrap();
+        sync(&mut windows, &remote, false, |_, _, _| {}).unwrap();
+        let (win, _, _, _) = data::merge(&mut windows, None).unwrap();
+        let (phone, _, _, _) = data::merge(&mut android, None).unwrap();
         assert!(win.same_data(&phone));
         let mut tasks = windows.prepare("SELECT id FROM todos ORDER BY id").unwrap();
         let ids = tasks.query_map([], |row| row.get::<_, String>(0)).unwrap()
@@ -283,7 +297,7 @@ mod tests {
             base: remote.base.clone(),
             legacy_path: "/LiteNote/conflict.json".into(),
         };
-        let error = sync(&mut windows, &conflict, false, |_, _| unreachable!()).unwrap_err();
+        let error = sync(&mut windows, &conflict, false, |_, _, _| unreachable!()).unwrap_err();
         assert!(error.contains("/LiteNote/conflict.sync") && error.contains("409 Conflict"));
 
         let mut end = TcpStream::connect(Url::parse(&remote.base).unwrap().socket_addrs(|| None).unwrap()[0]).unwrap();

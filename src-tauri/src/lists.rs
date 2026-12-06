@@ -15,6 +15,14 @@ pub(crate) struct TodoList {
     pub updated_at: i64,
     pub deleted: bool,
     pub replacement_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<ListVisibility>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct ListVisibility {
+    pub hidden: bool,
+    pub updated_at: i64,
 }
 
 pub(crate) fn db<R: Runtime>(app: &AppHandle<R>) -> Result<Connection, String> {
@@ -41,6 +49,15 @@ pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
            deleted INTEGER NOT NULL DEFAULT 0, replacement_id TEXT
          );
          INSERT OR IGNORE INTO lists (id,name,updated_at) VALUES ('default','',0);
+         CREATE TABLE IF NOT EXISTS list_visibility (
+           list_id TEXT PRIMARY KEY, hidden INTEGER NOT NULL, updated_at INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO list_visibility (list_id,hidden,updated_at)
+           SELECT id,1,0 FROM lists WHERE deleted=0 AND EXISTS (
+             SELECT 1 FROM settings WHERE (key='mobileHiddenList:' || lists.id AND value='true')
+               OR (key=CASE WHEN lists.id='default' THEN 'widgetVisible' ELSE 'window:' || lists.id || ':widgetVisible' END
+                   AND value='false')
+           );
          CREATE TABLE IF NOT EXISTS todos (
            id TEXT PRIMARY KEY, text TEXT NOT NULL DEFAULT '', color_id TEXT NOT NULL DEFAULT 'none',
            pinned INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
@@ -93,15 +110,20 @@ pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 
 pub(crate) fn read_lists(conn: &Connection) -> rusqlite::Result<Vec<TodoList>> {
     let mut stmt = conn.prepare(
-        "SELECT id,name,updated_at,deleted,replacement_id FROM lists ORDER BY id != 'default', rowid",
+        "SELECT lists.id,name,lists.updated_at,deleted,replacement_id,list_visibility.hidden,list_visibility.updated_at
+         FROM lists LEFT JOIN list_visibility ON list_visibility.list_id=lists.id
+         ORDER BY lists.id != 'default', lists.rowid",
     )?;
     let rows = stmt.query_map([], |row| {
+        let hidden: Option<bool> = row.get(5)?;
+        let updated_at: Option<i64> = row.get(6)?;
         Ok(TodoList {
             id: row.get(0)?,
             name: row.get(1)?,
             updated_at: row.get(2)?,
             deleted: row.get(3)?,
             replacement_id: row.get(4)?,
+            visibility: hidden.zip(updated_at).map(|(hidden, updated_at)| ListVisibility { hidden, updated_at }),
         })
     })?;
     rows.collect()
@@ -124,6 +146,30 @@ pub(crate) fn upsert_list(conn: &Connection, list: &TodoList) -> rusqlite::Resul
             list.replacement_id
         ],
     )
+}
+
+pub(crate) fn upsert_visibility(conn: &Connection, id: &str, state: ListVisibility) -> rusqlite::Result<()> {
+    // Both sides converge even if independent edits have the same timestamp.
+    conn.execute(
+        "INSERT INTO list_visibility (list_id,hidden,updated_at) VALUES (?1,?2,?3)
+         ON CONFLICT(list_id) DO UPDATE SET hidden=excluded.hidden,updated_at=excluded.updated_at
+         WHERE (excluded.updated_at,excluded.hidden)>(list_visibility.updated_at,list_visibility.hidden)",
+        params![id, state.hidden, state.updated_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_hidden(conn: &Connection, id: &str, hidden: bool) -> Result<(), String> {
+    let changed = conn.execute(
+        "INSERT INTO list_visibility (list_id,hidden,updated_at)
+         SELECT id,?2,?3 FROM lists WHERE id=?1 AND deleted=0
+         ON CONFLICT(list_id) DO UPDATE SET hidden=excluded.hidden,updated_at=MAX(excluded.updated_at,list_visibility.updated_at+1)",
+        params![id, hidden, now_ms()],
+    ).map_err(db_error)?;
+    if changed == 0 {
+        return Err("清单不存在或已删除".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn name(input: &str) -> Result<&str, String> {

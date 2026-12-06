@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,16 @@ fn sort_lists(lists: &mut [TodoList]) {
     lists.sort_unstable_by(|a, b| (a.id != DEFAULT_ID, &a.id).cmp(&(b.id != DEFAULT_ID, &b.id)));
 }
 
+fn visibility_changes(before: &[TodoList], after: &[TodoList]) -> Vec<String> {
+    let previous: HashMap<_, _> = before.iter().filter(|list| !list.deleted)
+        .filter_map(|list| Some((list.id.as_str(), list.visibility?.hidden)))
+        .collect();
+    after.iter().filter(|list| !list.deleted).filter_map(|list| {
+        let hidden = list.visibility?.hidden;
+        (previous.get(list.id.as_str()) != Some(&hidden)).then(|| list.id.clone())
+    }).collect()
+}
+
 fn read_snapshot(conn: &Connection) -> rusqlite::Result<Snapshot> {
     let mut lists = lists::read_lists(conn)?;
     sort_lists(&mut lists);
@@ -228,6 +238,9 @@ fn apply(conn: &Connection, snapshot: &Snapshot) -> rusqlite::Result<(bool, bool
     let mut lists_changed = false;
     for list in &snapshot.lists {
         lists_changed |= lists::upsert_list(conn, list)? != 0;
+        if let Some(visibility) = list.visibility {
+            lists::upsert_visibility(conn, &list.id, visibility)?;
+        }
     }
     let mut todos_changed = false;
     for deletion in &snapshot.deletions {
@@ -253,8 +266,9 @@ fn reassign_tasks_from_deleted_lists(conn: &Connection) -> rusqlite::Result<bool
 pub(super) fn merge<'a>(
     conn: &mut Connection,
     remote: impl IntoIterator<Item = &'a Snapshot>,
-) -> rusqlite::Result<(Snapshot, bool, bool)> {
+) -> rusqlite::Result<(Snapshot, bool, bool, Vec<String>)> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = lists::read_lists(&tx)?;
     let mut lists_changed = false;
     let mut todos_changed = false;
     for snapshot in remote {
@@ -264,12 +278,15 @@ pub(super) fn merge<'a>(
     }
     todos_changed |= reassign_tasks_from_deleted_lists(&tx)?;
     let result = read_snapshot(&tx)?;
+    let visibility = visibility_changes(&before, &result.lists);
+    lists_changed |= !visibility.is_empty();
     tx.commit()?;
-    Ok((result, lists_changed, todos_changed))
+    Ok((result, lists_changed, todos_changed, visibility))
 }
 
-pub(super) fn restore(conn: &mut Connection, mut snapshot: Snapshot) -> rusqlite::Result<()> {
+pub(super) fn restore(conn: &mut Connection, mut snapshot: Snapshot) -> rusqlite::Result<Vec<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = lists::read_lists(&tx)?;
     if snapshot.version == VERSION {
         tx.execute_batch("DELETE FROM todos; DELETE FROM todo_deletions; DELETE FROM lists;")?;
         apply(&tx, &snapshot)?;
@@ -289,7 +306,9 @@ pub(super) fn restore(conn: &mut Connection, mut snapshot: Snapshot) -> rusqlite
             }
         }
     }
-    tx.commit()
+    let visibility = visibility_changes(&before, &lists::read_lists(&tx)?);
+    tx.commit()?;
+    Ok(visibility)
 }
 
 #[cfg(test)]
@@ -347,14 +366,36 @@ mod tests {
             ('edited','Banana',200,100,1),('only-second','Second',0,102,0);").unwrap();
         let a = read_snapshot(&first).unwrap();
         let b = read_snapshot(&second).unwrap();
-        let (merged_a, _, _) = merge(&mut first, [&b, &a]).unwrap();
-        let (merged_b, _, _) = merge(&mut second, [&a, &b]).unwrap();
+        let (merged_a, _, _, _) = merge(&mut first, [&b, &a]).unwrap();
+        let (merged_b, _, _, _) = merge(&mut second, [&a, &b]).unwrap();
         assert!(merged_a.same_data(&merged_b));
         assert_eq!(merged_a.todos.len(), 3);
         assert_eq!(merged_a.todos[0].text, "Banana");
         for (db, expected) in [(&first, 0), (&second, 1)] {
             assert_eq!(db.query_row("SELECT reminded FROM todos WHERE id='edited'", [], |row| row.get::<_, i64>(0)).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn legacy_snapshots_and_concurrent_renames_keep_visibility() {
+        let mut db = database();
+        db.execute("INSERT INTO settings (key,value) VALUES ('mobileHiddenList:default','true')", []).unwrap();
+        lists::migrate(&mut db).unwrap();
+        assert!(read_snapshot(&db).unwrap().lists[0].visibility.unwrap().hidden);
+
+        let renamed = Snapshot::parse(
+            r#"{"version":2,"updated_at":20,"lists":[{"id":"default","name":"Renamed","updated_at":20,"deleted":false,"replacement_id":null}],"todos":[]}"#,
+            VERSION,
+        ).unwrap();
+        let (after, _, _, changes) = merge(&mut db, [&renamed]).unwrap();
+        assert_eq!(after.lists[0].name, "Renamed");
+        assert!(after.lists[0].visibility.unwrap().hidden);
+        assert!(changes.is_empty());
+
+        lists::set_hidden(&db, DEFAULT_ID, false).unwrap();
+        lists::migrate(&mut db).unwrap();
+        let (after, _, _, _) = merge(&mut db, [&renamed]).unwrap();
+        assert!(!after.lists[0].visibility.unwrap().hidden);
     }
 
     #[test]

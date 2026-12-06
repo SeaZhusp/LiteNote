@@ -285,7 +285,7 @@ fn sync_database(
     conn: &mut Connection,
     config: Option<&ConfigOverride>,
     import_legacy: bool,
-    on_merge: impl FnOnce(bool, bool),
+    on_merge: impl FnOnce(bool, bool, Vec<String>),
 ) -> Result<(), String> {
     let result = Remote::new(conn, config)
         .and_then(|remote| replicas::sync(conn, &remote, import_legacy, on_merge));
@@ -299,9 +299,10 @@ fn sync_to_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOverride
     let Some(attempt) = state.begin(trigger)? else {
         return Ok(());
     };
-    let result = sync_database(&mut lists::db(app)?, config, cfg!(desktop), |lists_changed, todos_changed| {
+    let result = sync_database(&mut lists::db(app)?, config, cfg!(desktop), |lists_changed, todos_changed, visibility| {
         if lists_changed {
             widget_windows::schedule_list_refresh(app);
+            widget_windows::schedule_visibility_refresh(app, visibility);
         }
         if todos_changed {
             lists::notify_todos(app, None);
@@ -322,8 +323,9 @@ fn download_from_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOv
         Some(response) => read_remote(response, data::VERSION)?,
         None => read_remote(remote.get(&remote.legacy_path)?.ok_or("找不到云端备份")?, 1)?,
     };
-    data::restore(&mut conn, snapshot).map_err(lists::db_error)?;
+    let visibility = data::restore(&mut conn, snapshot).map_err(lists::db_error)?;
     widget_windows::schedule_list_refresh(app);
+    widget_windows::schedule_visibility_refresh(app, visibility);
     lists::notify_todos(app, None);
     Ok(())
 }
