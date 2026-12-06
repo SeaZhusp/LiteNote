@@ -46,28 +46,20 @@ export function ListPopover({
     const anchor = anchorRef.current;
     if (!anchor) return;
     const rect = anchor.getBoundingClientRect();
-    const width = Math.max(232, rect.width);
-    const below = window.innerHeight - rect.bottom;
-    const maxHeight = Math.max(160, Math.min(360, below - 12));
-    if (below < 180 && rect.top > below) {
-      setStyle({
-        position: "fixed",
-        left: rect.left,
-        bottom: window.innerHeight - rect.top + 4,
-        width,
-        maxHeight: Math.max(160, Math.min(360, rect.top - 12)),
-        zIndex: 180,
-      });
-    } else {
-      setStyle({
-        position: "fixed",
-        top: rect.bottom + 4,
-        left: rect.left,
-        width,
-        maxHeight,
-        zIndex: 180,
-      });
-    }
+    const edge = 8;
+    const gap = 4;
+    const width = Math.min(Math.max(232, rect.width), window.innerWidth - edge * 2);
+    const below = window.innerHeight - rect.bottom - gap - edge;
+    const above = rect.top - gap - edge;
+    const opensAbove = below < 180 && above > below;
+    setStyle({
+      position: "fixed",
+      left: Math.max(edge, Math.min(rect.left, window.innerWidth - width - edge)),
+      ...(opensAbove ? { bottom: window.innerHeight - rect.top + gap } : { top: rect.bottom + gap }),
+      width,
+      maxHeight: Math.max(0, Math.min(360, opensAbove ? above : below)),
+      zIndex: 180,
+    });
   }, [anchorRef]);
 
   useLayoutEffect(() => {
@@ -78,13 +70,17 @@ export function ListPopover({
       onClose();
     };
     const timer = window.setTimeout(() => document.addEventListener("mousedown", onOutside), 0);
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && popRef.current?.contains(event.target)) return;
+      updatePosition();
+    };
     window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       window.clearTimeout(timer);
       document.removeEventListener("mousedown", onOutside);
       window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", updatePosition, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [anchorRef, onClose, updatePosition]);
 
@@ -186,9 +182,9 @@ export function ListPopover({
       ref={popRef}
       role="menu"
       style={style}
-      className="overflow-hidden rounded-xl border border-neutral-200 bg-white/95 p-1.5 shadow-2xl backdrop-blur"
+      className="flex flex-col overflow-hidden rounded-xl border border-neutral-200 bg-white/95 p-1.5 shadow-2xl backdrop-blur"
     >
-      <div className="max-h-64 overflow-y-auto">
+      <div className="min-h-0 overflow-y-auto overscroll-y-contain">
         {lists.map((list) => {
           const renaming = renamingId === list.id;
           const current = list.id === currentId;
@@ -272,7 +268,7 @@ export function ListPopover({
         })}
       </div>
 
-      <div className="mt-1 border-t border-neutral-200 pt-1">
+      <div className="mt-1 shrink-0 border-t border-neutral-200 pt-1">
         {creating ? (
           <div className="flex items-center gap-1 px-1">
             <input
@@ -320,7 +316,7 @@ export function ListPopover({
         )}
       </div>
 
-      {error ? <p className="px-2 pt-1 text-[11px] text-red-600">{error}</p> : null}
+      {error ? <p className="shrink-0 px-2 pt-1 text-[11px] text-red-600">{error}</p> : null}
     </div>,
     document.body,
   );
