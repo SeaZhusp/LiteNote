@@ -5,7 +5,7 @@ import {
   DEFAULT_FULL_WINDOW_WIDTH,
   readWindowInnerSize,
   setWindowLogicalSize,
-  isLikelyFullModeSize,
+  isValidFullModeSize,
   isOversizedFullSize,
   resolveStoredFullSize,
   type WindowLogicalSize,
@@ -32,7 +32,7 @@ export function useFocusWindowSize(
   );
   const didFullRestoreCheck = useRef(false);
 
-  // 同步 DB 中的完整模式尺寸（忽略被误写入的专注/膨胀尺寸）
+  // 同步 DB 中进入专注模式前保存的完整尺寸。
   useEffect(() => {
     if (!settingsReady) return;
     const resolved = resolveStoredFullSize(fullWindowWidth, fullWindowHeight);
@@ -54,20 +54,14 @@ export function useFocusWindowSize(
     }
   }, [settingsReady, fullWindowWidth, fullWindowHeight, focusMode]);
 
-  // 完整模式启动：若 window-state 恢复了专注模式矮窗口，则恢复完整尺寸
+  // 完整模式沿用 window-state 恢复的尺寸。这里仅处理旧版本可能保存的膨胀尺寸。
   useEffect(() => {
     if (!settingsReady || focusMode || didFullRestoreCheck.current) return;
     didFullRestoreCheck.current = true;
     void (async () => {
       const current = await readWindowInnerSize();
-      const full = fullSizeRef.current;
-      if (!current) return;
-      if (!isLikelyFullModeSize(current) && full.height > current.height) {
-        await setWindowLogicalSize(full);
-        return;
-      }
-      if (isOversizedFullSize(current)) {
-        await setWindowLogicalSize(full);
+      if (current && isOversizedFullSize(current)) {
+        await setWindowLogicalSize(fullSizeRef.current);
       }
     })();
   }, [settingsReady, focusMode]);
@@ -83,12 +77,12 @@ export function useFocusWindowSize(
       prevFocusMode.current = focusMode;
 
       if (focusMode) {
-        // 刚进入专注：仅在当前为完整模式尺寸时更新 fullWindow*，避免误存放大后的值
+        // 刚从完整模式切入时，记录实际窗口尺寸，供退出专注模式时恢复。
         if (wasFocus === false) {
           const current = await readWindowInnerSize();
           if (cancelled) return;
 
-          if (current && isLikelyFullModeSize(current)) {
+          if (current && isValidFullModeSize(current)) {
             fullSizeRef.current = { width: current.width, height: current.height };
             focusWidthRef.current = current.width;
             await saveSetting("fullWindowWidth", current.width);
