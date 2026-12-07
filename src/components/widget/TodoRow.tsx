@@ -13,6 +13,59 @@ import { useNow } from "@/hooks/useNow";
 import { RowActionIcon } from "./RowActionIcon";
 import { Tooltip } from "./Tooltip";
 
+export function TodoTextEditor({
+  text,
+  onChange,
+  onEnd,
+  label,
+  readOnly = false,
+}: {
+  text: string;
+  onChange: (text: string) => void;
+  onEnd: () => void;
+  label?: string;
+  readOnly?: boolean;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const editor = ref.current;
+    if (editor) {
+      editor.focus();
+      editor.setSelectionRange(editor.value.length, editor.value.length);
+    }
+  }, []);
+
+  return (
+    <textarea
+      ref={ref}
+      data-tauri-no-drag
+      aria-label={label}
+      className="min-h-10 w-0 flex-1 resize-none bg-transparent text-sm leading-snug outline-none ring-0"
+      style={{ color: "var(--ln-theme-text)" }}
+      rows={2}
+      value={text}
+      readOnly={readOnly}
+      onChange={(e) => onChange(e.target.value)}
+      onBlur={onEnd}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) {
+          e.stopPropagation();
+          return;
+        }
+        if (e.key === "Escape" || e.key === "Enter") {
+          e.stopPropagation();
+          if (e.key === "Enter" && e.shiftKey) return;
+          e.preventDefault();
+          e.currentTarget.blur();
+        } else if (e.key === " ") {
+          e.stopPropagation();
+        }
+      }}
+    />
+  );
+}
+
 interface TodoRowProps {
   todo: TodoItem;
   locale: Locale;
@@ -139,7 +192,6 @@ function ManagementTodoRow({
 }: Omit<TodoRowProps, "focusMode">) {
   const accent = COLOR_DOT_STYLE[todo.colorId].background;
   const trashColor = "var(--ln-theme-text-secondary)";
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const setTodoNote = useTodoStore((s) => s.setTodoNote);
   const setTodoProgress = useTodoStore((s) => s.setTodoProgress);
@@ -201,15 +253,6 @@ function ManagementTodoRow({
         : null,
     [todo.isRecurring, todo.recurrenceType, todo.recurrenceConfig, locale],
   );
-
-  // 进入编辑态时，光标定位到文本末尾
-  useEffect(() => {
-    if (editing && textareaRef.current) {
-      const el = textareaRef.current;
-      el.focus();
-      el.setSelectionRange(el.value.length, el.value.length);
-    }
-  }, [editing]);
 
   // 备注/进度气泡卡片：Esc 关闭 + 外部点击关闭
   const rowRef = useRef<HTMLDivElement>(null);
@@ -337,30 +380,7 @@ function ManagementTodoRow({
         }}
       >
         {editing ? (
-          <textarea
-            ref={textareaRef}
-            data-tauri-no-drag
-            className="min-h-10 w-0 flex-1 resize-none bg-transparent text-sm leading-snug outline-none ring-0"
-            style={{ color: "var(--ln-theme-text)" }}
-            rows={2}
-            value={todo.text}
-            onChange={(e) => onChangeText(e.target.value)}
-            onBlur={onEndEdit}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                (e.target as HTMLTextAreaElement).blur();
-              } else if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                (e.target as HTMLTextAreaElement).blur();
-              } else if (e.key === "Enter" && e.shiftKey) {
-                e.stopPropagation(); // 允许默认换行，阻止冒泡到父按钮
-              } else if (e.key === " ") {
-                e.stopPropagation(); // 允许输入空格，阻止冒泡到父按钮
-              }
-            }}
-          />
+          <TodoTextEditor text={todo.text} onChange={onChangeText} onEnd={onEndEdit} />
         ) : (
           <div className="flex min-w-0 flex-1 flex-col py-0.5">
             <div className="flex items-center gap-1.5">

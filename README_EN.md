@@ -57,7 +57,7 @@ Most to-do apps pile on features and grow heavy — not ideal for a sticky-on-de
 
 ### Data & sync
 
-- **WebDAV sync** — Built-in Jianguoyun preset. The first sync runs about 150 seconds after launch, then every 5 minutes as a two-way merge (last-write-wins by update time, including deletions). "Sync now" force-uploads local data; cloud restore is also available. Passwords are stored with AES-GCM encryption
+- **WebDAV sync** — Built-in Jianguoyun preset. Automatic and manual sync merge lists, tasks and deletions. Each device publishes its own snapshot. Windows can import the existing `.v2.json` backup on first sync. Windows and Android use the same server, account and remote path.
 - **Export** — Export the current list to a txt file, split into pending and completed sections
 
 ### Personalization

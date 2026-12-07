@@ -10,6 +10,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "http",
+ "quick-xml 0.39.4",
  "rand 0.8.6",
  "reqwest 0.12.28",
  "rusqlite",

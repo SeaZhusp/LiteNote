@@ -575,6 +575,7 @@ fn check_and_notify(app: &AppHandle, db_path: &std::path::Path) {
 
     // 2. 循环待办自动推进
     if advance_recurring_todos(&conn, now) {
+        webdav::queue_sync_after_write(app);
         lists::notify_todos(app, None);
     }
 }
@@ -609,17 +610,20 @@ fn reminder_action(
             } else {
                 now_ms() + delay * 60_000
             };
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE todos SET due_date = ?2, reminded = 0, update_time = MAX(?3,update_time+1) WHERE id = ?1",
                 rusqlite::params![todo_id, new_due, now_ms()],
             )
             .map_err(|e| format!("更新失败: {e}"))?;
+            if changed > 0 {
+                webdav::queue_sync_after_write(&app);
+            }
         }
         "close" => {
             // 「我知道了」/× 关闭弹窗，标记本轮已提醒
             conn.execute(
-                "UPDATE todos SET reminded = 1, update_time = MAX(?2,update_time+1) WHERE id = ?1",
-                rusqlite::params![todo_id, now_ms()],
+                "UPDATE todos SET reminded = 1 WHERE id = ?1",
+                rusqlite::params![todo_id],
             )
             .map_err(|e| format!("更新失败: {e}"))?;
         }
@@ -969,6 +973,7 @@ pub fn run() {
             webdav::webdav_set_config,
             webdav::webdav_get_config,
             webdav::webdav_test,
+            webdav::webdav_queue_sync,
             webdav::webdav_sync_now,
             webdav::webdav_restore,
             webdav::webdav_status,
@@ -990,6 +995,7 @@ pub fn run() {
             None,
         ))
         .manage(widget_windows::WidgetState::default())
+        .manage(webdav::SyncState::default())
         .on_window_event(widget_windows::on_window_event)
         .setup(|app| {
             lists::initialize(app.handle())?;

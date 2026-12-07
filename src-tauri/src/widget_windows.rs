@@ -1,4 +1,6 @@
 use std::sync::{mpsc, Mutex};
+#[cfg(target_os = "windows")]
+use std::time::{Duration, Instant};
 
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -10,12 +12,14 @@ use tauri_plugin_window_state::AppHandleExt;
 use crate::{
     ensure_window_on_screen,
     lists::{self, TodoList, DEFAULT_ID},
-    now_ms, read_setting_bool, read_setting_string, window_persist_flags, SETTINGS_UPDATED_EVENT,
+    now_ms, read_setting_bool, read_setting_string, webdav, window_persist_flags, SETTINGS_UPDATED_EVENT,
 };
 
 const WIDGET_PREFIX: &str = "widget-";
 const TRAY_ID: &str = "litenote-tray";
 const LIST_DIALOG_EVENT: &str = "litenote-list-dialog-requested";
+#[cfg(target_os = "windows")]
+const WIDGET_FOCUS_HANDOFF: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +32,8 @@ pub(crate) enum ListDialogRequest {
 pub(crate) struct WidgetState {
     opening: Mutex<()>,
     last_active: Mutex<Option<String>>,
+    #[cfg(target_os = "windows")]
+    last_blur: Mutex<Option<Instant>>,
     list_dialog_request: Mutex<Option<(String, ListDialogRequest)>>,
 }
 
@@ -178,8 +184,14 @@ fn display<R: Runtime>(
 }
 
 fn show<R: Runtime>(app: &AppHandle<R>, id: &str, cascade: bool) -> Result<(), String> {
-    display(app, &get_list(app, id)?, true, cascade)?;
-    set_widget_bool(app, id, "widgetVisible", true)
+    let list = get_list(app, id)?;
+    display(app, &list, true, cascade)?;
+    set_widget_bool(app, id, "widgetVisible", true)?;
+    if list.visibility.is_some_and(|state| state.hidden) {
+        lists::set_hidden(&lists::db(app)?, id, false)?;
+        webdav::queue_sync_after_write(app);
+    }
+    Ok(())
 }
 
 pub(crate) fn restore_visible<R: Runtime>(
@@ -192,11 +204,11 @@ pub(crate) fn restore_visible<R: Runtime>(
         .into_iter()
         .filter(|list| {
             !list.deleted
-                && read_setting_bool(
+                && list.visibility.map(|state| !state.hidden).unwrap_or_else(|| read_setting_bool(
                     &conn,
                     &window_key(&list.id, "widgetVisible"),
                     list.id == DEFAULT_ID,
-                )
+                ))
         })
         .collect();
     if visible.is_empty() && fallback {
@@ -249,6 +261,8 @@ fn hide<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
     app.save_window_state(window_persist_flags())
         .map_err(|e| e.to_string())?;
     window.hide().map_err(|e| e.to_string())?;
+    lists::set_hidden(&lists::db(app)?, id, true)?;
+    webdav::queue_sync_after_write(app);
     let _ = rebuild_tray(app);
     set_widget_bool(app, id, "widgetVisible", false)
 }
@@ -260,8 +274,25 @@ pub(crate) fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &Win
     let app = window.app_handle();
     match event {
         WindowEvent::Focused(true) => {
-            *app.state::<WidgetState>().last_active.lock().unwrap() = Some(id.into());
+            let state = app.state::<WidgetState>();
+            let mut last_active = state.last_active.lock().unwrap();
+            #[cfg(target_os = "windows")]
+            {
+                let last_blur = state.last_blur.lock().unwrap().take();
+                // Ignore the short handoff when focus moves between two LiteNote lists.
+                if last_active.as_deref().is_none_or(|previous| previous == id)
+                    || last_blur.is_some_and(|blur| blur.elapsed() >= WIDGET_FOCUS_HANDOFF)
+                {
+                    webdav::sync_on_window_focus(app);
+                }
+            }
+            *last_active = Some(id.into());
+            drop(last_active);
             let _ = rebuild_tray(app);
+        }
+        #[cfg(target_os = "windows")]
+        WindowEvent::Focused(false) => {
+            *app.state::<WidgetState>().last_blur.lock().unwrap() = Some(Instant::now());
         }
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
@@ -446,6 +477,27 @@ pub(crate) fn schedule_list_refresh<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+pub(crate) fn schedule_visibility_refresh<R: Runtime>(app: &AppHandle<R>, changed_ids: Vec<String>) {
+    if changed_ids.is_empty() {
+        return;
+    }
+    schedule_action(app, move |app| {
+        let lists = lists::read_lists(&lists::db(app)?).map_err(lists::db_error)?;
+        for list in lists.iter().filter(|list| !list.deleted && changed_ids.contains(&list.id)) {
+            let Some(state) = list.visibility else { continue };
+            let window = app.get_webview_window(&label(&list.id));
+            if state.hidden {
+                if let Some(window) = window {
+                    window.hide().map_err(|error| error.to_string())?;
+                }
+            } else if !window.is_some_and(|window| window.is_visible().unwrap_or(false)) {
+                display(app, list, false, false)?;
+            }
+        }
+        rebuild_tray(app)
+    });
+}
+
 #[tauri::command]
 pub(crate) fn hide_widget_window(window: WebviewWindow) -> Result<(), String> {
     hide(&window)
@@ -504,6 +556,7 @@ pub(crate) async fn create_todo_list(app: AppHandle, name: String) -> Result<(),
                 rusqlite::params![id, name, now_ms()],
             )
             .map_err(lists::db_error)?;
+        webdav::queue_sync_after_write(&app);
         let result = show(&app, &id, true);
         schedule_list_refresh(&app);
         result
@@ -539,6 +592,7 @@ pub(crate) fn rename_todo_list(
     if changed == 0 {
         return Err("清单不存在或已删除".into());
     }
+    webdav::queue_sync_after_write(app);
     schedule_list_refresh(app);
     Ok(())
 }
@@ -552,6 +606,7 @@ pub(crate) fn move_todo(
     let source = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
     let app = window.app_handle();
     lists::move_todo_in_db(&mut lists::db(app)?, &todo_id, source, &target_id)?;
+    webdav::queue_sync_after_write(app);
     lists::notify_todos(app, Some(&[source, &target_id]));
     Ok(())
 }
@@ -566,6 +621,7 @@ pub(crate) fn delete_todo_list(
     let source = source_id.as_deref().unwrap_or(current);
     let app = window.app_handle();
     lists::delete_list_in_db(&mut lists::db(app)?, source, target_id.as_deref())?;
+    webdav::queue_sync_after_write(app);
     if let Some(target) = target_id.as_deref() {
         lists::notify_todos(app, Some(&[source, target]));
     }
