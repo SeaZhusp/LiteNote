@@ -5,6 +5,7 @@ import { useTodoStore } from "@/stores/todoStore";
 import type { Locale } from "@/i18n";
 import { t } from "@/i18n";
 import { COLOR_DOT_STYLE } from "@/lib/itemColors";
+import { canDragBetweenWindows } from "@/lib/lists";
 import { prioritySortGroup } from "@/lib/todoSort";
 import { formatDueDate } from "@/lib/dueDate";
 import { formatRecurrence, formatRecurrenceShort, computeNextDueDate } from "@/lib/recurrence";
@@ -204,8 +205,8 @@ function ManagementTodoRow({
 
   const sortable = useSortable({
     id: todo.id,
-    disabled: { draggable: todo.completed || editing, droppable: todo.completed },
-    data: { type: "todo" as const, priorityGroup: prioritySortGroup(todo) },
+    disabled: { draggable: editing || (todo.completed && !canDragBetweenWindows()), droppable: todo.completed },
+    data: { type: "todo" as const, priorityGroup: prioritySortGroup(todo), completed: todo.completed },
   });
 
   // 每分钟刷新当前时间戳，确保逾期状态能自动更新
@@ -297,7 +298,11 @@ function ManagementTodoRow({
         rowRef.current = node;
       }}
       {...sortable.attributes}
-      {...sortable.listeners}
+      {...(todo.completed ? {
+        onPointerDown: (event: React.PointerEvent) => {
+          if (event.pointerType === "mouse") sortable.listeners?.onPointerDown?.(event);
+        },
+      } : sortable.listeners)}
       data-tauri-no-drag
       onContextMenu={(e) => {
         e.preventDefault();
