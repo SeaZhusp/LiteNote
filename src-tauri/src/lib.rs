@@ -966,6 +966,7 @@ pub fn run() {
             widget_windows::rename_todo_list,
             widget_windows::delete_todo_list,
             widget_windows::move_todo,
+            widget_windows::todo_window_at_point,
             update_shortcuts,
             save_background_image,
             read_background_image,
