@@ -3,6 +3,7 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { WidgetShell } from "@/components/widget/WidgetShell";
 import { ReminderWindow } from "@/components/window/ReminderWindow";
 import { useAppInit } from "@/hooks/useAppInit";
+import { isWindows, keyEventToShortcut, shortcutsMatch } from "@/lib/shortcuts";
 import { useSettingsStore } from "@/stores/settingsStore";
 
 function App() {
@@ -26,6 +27,28 @@ function MainApp() {
 
   const theme = useSettingsStore((s) => s.theme);
   const locked = useSettingsStore((s) => s.locked);
+
+  useEffect(() => {
+    if (!isWindows()) return;
+
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || !document.hasFocus()) return;
+      const shortcut = keyEventToShortcut(event);
+      const settings = useSettingsStore.getState();
+      if (!shortcut || !settings.initialized) return;
+
+      if (shortcutsMatch(settings.shortcutFocusMode, shortcut)) {
+        event.preventDefault();
+        if (!event.repeat) settings.setFocusMode(!settings.focusMode);
+      } else if (shortcutsMatch(settings.shortcutPin, shortcut)) {
+        event.preventDefault();
+        if (!event.repeat) settings.setAlwaysOnTop(!settings.alwaysOnTop);
+      }
+    };
+
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, []);
 
   // 绑定 data-theme 到 html 根节点
   useEffect(() => {
