@@ -767,26 +767,8 @@ pub(crate) fn read_setting_string_app<R: Runtime>(
 
 /// 从 settings 表读取快捷键配置并注册全局快捷键（空字符串 = 不注册）
 fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let (toggle_window, toggle_focus, toggle_pin) = match litenote_db_path(app) {
-        Some(db_path) if db_path.exists() => match Connection::open(&db_path) {
-            Ok(conn) => (
-                read_setting_string(&conn, "shortcutToggleWindow", "CmdOrCtrl+Shift+L"),
-                read_setting_string(&conn, "shortcutFocusMode", "CmdOrCtrl+Shift+F"),
-                read_setting_string(&conn, "shortcutPin", "CmdOrCtrl+Shift+P"),
-            ),
-            Err(_) => (
-                "CmdOrCtrl+Shift+L".to_string(),
-                "CmdOrCtrl+Shift+F".to_string(),
-                "CmdOrCtrl+Shift+P".to_string(),
-            ),
-        },
-        _ => (
-            "CmdOrCtrl+Shift+L".to_string(),
-            "CmdOrCtrl+Shift+F".to_string(),
-            "CmdOrCtrl+Shift+P".to_string(),
-        ),
-    };
-
+    let conn = lists::db(app)?;
+    let toggle_window = read_setting_string(&conn, "shortcutToggleWindow", "CmdOrCtrl+Shift+L");
     let mut errors: Vec<String> = Vec::new();
 
     if !toggle_window.is_empty() {
@@ -803,29 +785,24 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
         }
     }
 
-    if !toggle_focus.is_empty() {
-        if let Err(e) = app.global_shortcut().on_shortcut(
-            toggle_focus.as_str(),
-            move |app, _shortcut, event| {
-                if event.state == ShortcutState::Pressed {
-                    let _ = widget_windows::toggle_setting(app, "focusMode");
-                }
-            },
-        ) {
-            errors.push(format!("{toggle_focus}: {e}"));
-        }
-    }
-
-    if !toggle_pin.is_empty() {
-        if let Err(e) = app.global_shortcut().on_shortcut(
-            toggle_pin.as_str(),
-            move |app, _shortcut, event| {
-                if event.state == ShortcutState::Pressed {
-                    let _ = widget_windows::toggle_setting(app, "alwaysOnTop");
-                }
-            },
-        ) {
-            errors.push(format!("{toggle_pin}: {e}"));
+    // Windows 上由获得焦点的清单窗口处理专注模式和置顶快捷键。
+    #[cfg(not(target_os = "windows"))]
+    for (setting, default, action) in [
+        ("shortcutFocusMode", "CmdOrCtrl+Shift+F", "focusMode"),
+        ("shortcutPin", "CmdOrCtrl+Shift+P", "alwaysOnTop"),
+    ] {
+        let shortcut = read_setting_string(&conn, setting, default);
+        if !shortcut.is_empty() {
+            if let Err(e) = app.global_shortcut().on_shortcut(
+                shortcut.as_str(),
+                move |app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        let _ = widget_windows::toggle_setting(app, action);
+                    }
+                },
+            ) {
+                errors.push(format!("{shortcut}: {e}"));
+            }
         }
     }
 
