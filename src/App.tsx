@@ -32,10 +32,15 @@ function MainApp() {
     if (!isWindows()) return;
 
     const handleShortcut = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || !document.hasFocus()) return;
+      if (event.defaultPrevented || !document.hasFocus()) return;
       const shortcut = keyEventToShortcut(event);
+      if (!shortcut) return;
+
+      // Suppress WebView2's system print shortcut even when LiteNote has no binding for it.
+      if (shortcutsMatch("Ctrl+Shift+P", shortcut)) event.preventDefault();
+
       const settings = useSettingsStore.getState();
-      if (!shortcut || !settings.initialized) return;
+      if (event.isComposing || !settings.initialized) return;
 
       if (shortcutsMatch(settings.shortcutFocusMode, shortcut)) {
         event.preventDefault();
