@@ -126,3 +126,16 @@
   --ln-todo-p-important: #ea580c;
   --ln-todo-p-urgent: #dc2626;
 }
+
+.ln-settings-colors {
+  --ln-settings-text: var(--ln-theme-text);
+  --ln-settings-text-secondary: var(--ln-theme-text-secondary);
+  --ln-settings-text-muted: var(--ln-theme-text-muted);
+  color: var(--ln-settings-text);
+}
+
+:root:is([data-theme="dark"], [data-theme="glass"], :not([data-theme])) .ln-settings-colors {
+  --ln-settings-text: var(--ln-cloud);
+  --ln-settings-text-secondary: var(--ln-cloud);
+  --ln-settings-text-muted: var(--ln-cloud);
+}

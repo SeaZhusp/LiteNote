@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { WidgetShell } from "@/components/widget/WidgetShell";
 import { ReminderWindow } from "@/components/window/ReminderWindow";
@@ -28,7 +28,7 @@ function MainApp() {
   const locked = useSettingsStore((s) => s.locked);
 
   // 绑定 data-theme 到 html 根节点
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 

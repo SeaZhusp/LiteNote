@@ -17,6 +17,7 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_window_state::StateFlags;
 
 mod lists;
+mod todo_appearance;
 mod webdav;
 mod widget_windows;
 
@@ -971,6 +972,7 @@ pub fn run() {
             read_background_image,
             clear_background_image,
             webdav::webdav_set_config,
+            todo_appearance::set_todo_priority_appearance,
             webdav::webdav_get_config,
             webdav::webdav_test,
             webdav::webdav_queue_sync,

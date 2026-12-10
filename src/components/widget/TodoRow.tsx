@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { useSettingsStore } from "@/stores/settingsStore";
 import { useTodoStore } from "@/stores/todoStore";
 import type { Locale } from "@/i18n";
 import { t } from "@/i18n";
-import { COLOR_DOT_STYLE } from "@/lib/itemColors";
+import { completedCheckColor, todoDefaultColor } from "@/lib/todoImportanceColors";
 import { prioritySortGroup } from "@/lib/todoSort";
 import { formatDueDate } from "@/lib/dueDate";
 import { formatRecurrence, formatRecurrenceShort, computeNextDueDate } from "@/lib/recurrence";
-import type { TodoItem } from "@/types/todo";
+import type { TodoColorId, TodoItem } from "@/types/todo";
 import { useNow } from "@/hooks/useNow";
 import { RowActionIcon } from "./RowActionIcon";
 import { Tooltip } from "./Tooltip";
@@ -99,6 +100,31 @@ export function TodoRow(props: TodoRowProps) {
   return <ManagementTodoRow {...props} />;
 }
 
+export function TodoCompletionMark({ colorId, completed = false }: { colorId: TodoColorId; completed?: boolean }) {
+  const customColor = useSettingsStore((s) => s.todoPriorityColors[colorId]);
+  const ringWidth = useSettingsStore((s) => s.todoPriorityRingWidth);
+  const color = customColor ?? todoDefaultColor(colorId);
+
+  return (
+    <span
+      aria-hidden
+      className={
+        "flex h-[0.875rem] w-[0.875rem] shrink-0 items-center justify-center rounded-full border " +
+        (completed ? "border-transparent text-[0.5rem] font-semibold leading-none text-white" : "bg-transparent")
+      }
+      style={completed
+        ? {
+            background: color,
+            color: customColor ? completedCheckColor(customColor) : undefined,
+            boxShadow: "inset 0 0 0 1px rgb(255 255 255 / 0.2)",
+          }
+        : { borderColor: color, borderWidth: ringWidth }}
+    >
+      {completed ? "✓" : null}
+    </span>
+  );
+}
+
 function FocusTodoRow({
   todo,
   locale,
@@ -108,8 +134,6 @@ function FocusTodoRow({
   locale: Locale;
   onToggleCompleted: () => void;
 }) {
-  const accent = COLOR_DOT_STYLE[todo.colorId].background;
-
   return (
     <div
       data-tauri-no-drag
@@ -128,10 +152,7 @@ function FocusTodoRow({
             onToggleCompleted();
           }}
         >
-          <span
-            className="flex h-[0.875rem] w-[0.875rem] items-center justify-center rounded-full border bg-transparent"
-            style={{ borderColor: accent }}
-          />
+          <TodoCompletionMark colorId={todo.colorId} />
         </button>
       ) : (
         <button
@@ -144,10 +165,7 @@ function FocusTodoRow({
             onToggleCompleted();
           }}
         >
-          <span
-            className="flex h-[0.875rem] w-[0.875rem] items-center justify-center rounded-full border bg-transparent"
-            style={{ borderColor: accent }}
-          />
+          <TodoCompletionMark colorId={todo.colorId} />
         </button>
       )}
       <div className="flex min-w-0 flex-1 flex-col py-2">
@@ -190,7 +208,7 @@ function ManagementTodoRow({
   openNoteForId,
   onOpenNote,
 }: Omit<TodoRowProps, "focusMode">) {
-  const accent = COLOR_DOT_STYLE[todo.colorId].background;
+  const accent = todoDefaultColor(todo.colorId);
   const trashColor = "var(--ln-theme-text-secondary)";
 
   const setTodoNote = useTodoStore((s) => s.setTodoNote);
@@ -331,10 +349,7 @@ function ManagementTodoRow({
             onToggleCompleted();
           }}
         >
-          <span
-            className="flex h-[0.875rem] w-[0.875rem] items-center justify-center rounded-full border bg-transparent"
-            style={{ borderColor: accent }}
-          />
+          <TodoCompletionMark colorId={todo.colorId} />
         </button>
       ) : (
         <button
@@ -352,19 +367,7 @@ function ManagementTodoRow({
             onToggleCompleted();
           }}
         >
-          <span
-            className={
-              "flex h-[0.875rem] w-[0.875rem] items-center justify-center rounded-full border text-[0.5rem] font-semibold leading-none " +
-              (todo.completed ? "border-transparent text-white" : "bg-transparent")
-            }
-            style={
-              todo.completed
-                ? { background: accent, boxShadow: "inset 0 0 0 1px rgb(255 255 255 / 0.2)" }
-                : { borderColor: accent }
-            }
-          >
-            {todo.completed ? "✓" : null}
-          </span>
+          <TodoCompletionMark colorId={todo.colorId} completed={todo.completed} />
         </button>
       )}
       <button
