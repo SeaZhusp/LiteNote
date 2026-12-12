@@ -53,6 +53,7 @@ export function useWidgetActions(locale: Locale) {
       .listen(TauriEvent.WINDOW_BLUR, () => {
         setMenu(null);
         setSelectedId(null);
+        setOpenNoteForId(null);
       })
       .catch((error) => console.error("[LiteNote] 监听窗口失焦失败:", error));
     return () => { void unlisten.then((dispose) => dispose?.()); };
