@@ -50,7 +50,10 @@ export function useWidgetActions(locale: Locale) {
   useEffect(() => {
     if (!isTauri()) return;
     const unlisten = getCurrentWindow()
-      .listen(TauriEvent.WINDOW_BLUR, () => setMenu(null))
+      .listen(TauriEvent.WINDOW_BLUR, () => {
+        setMenu(null);
+        setSelectedId(null);
+      })
       .catch((error) => console.error("[LiteNote] 监听窗口失焦失败:", error));
     return () => { void unlisten.then((dispose) => dispose?.()); };
   }, []);
