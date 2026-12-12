@@ -80,10 +80,10 @@ interface TodoRowProps {
   onToggleCompleted: () => void;
   /** hover 行时显示删除图标，点击后请求删除（需二次确认） */
   onRequestDelete: () => void;
-  /** 由右键菜单触发的「备注与进度」气泡待办 id（null 表示无） */
+  /** 当前打开「备注与进度」气泡的待办 id（null 表示无） */
   openNoteForId?: string | null;
-  /** 关闭备注气泡时回调（用于清空触发源） */
-  onOpenNote?: (id: string) => void;
+  /** 传入待办 id 打开气泡，传入 null 关闭 */
+  onOpenNote?: (id: string | null) => void;
 }
 
 export function TodoRow(props: TodoRowProps) {
@@ -196,7 +196,7 @@ function ManagementTodoRow({
   const setTodoNote = useTodoStore((s) => s.setTodoNote);
   const setTodoProgress = useTodoStore((s) => s.setTodoProgress);
   // 备注/进度气泡卡片展开态
-  const [notePopoverOpen, setNotePopoverOpen] = useState(false);
+  const notePopoverOpen = openNoteForId === todo.id;
   // 备注图标 hover 时的预览 tooltip 显隐
   const [noteTipOpen, setNoteTipOpen] = useState(false);
   const hasNote = todo.note.trim().length > 0;
@@ -256,34 +256,24 @@ function ManagementTodoRow({
 
   // 备注/进度气泡卡片：Esc 关闭 + 外部点击关闭
   const rowRef = useRef<HTMLDivElement>(null);
-  // 右键菜单触发时，自动展开该待办的气泡
-  useEffect(() => {
-    if (openNoteForId && openNoteForId === todo.id) {
-      setNotePopoverOpen(true);
-    }
-  }, [openNoteForId, todo.id]);
   useEffect(() => {
     if (!notePopoverOpen) return;
     const onDocClick = (e: MouseEvent) => {
       const target = e.target as Node;
       if (rowRef.current && !rowRef.current.contains(target)) {
-        setNotePopoverOpen(false);
+        onOpenNote?.(null);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setNotePopoverOpen(false);
+      if (e.key === "Escape") onOpenNote?.(null);
     };
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKey);
-    // 关闭时若由右键菜单触发，则清空触发源
     return () => {
       document.removeEventListener("mousedown", onDocClick);
       document.removeEventListener("keydown", onKey);
-      if (openNoteForId && openNoteForId === todo.id && onOpenNote) {
-        onOpenNote(todo.id);
-      }
     };
-  }, [notePopoverOpen, openNoteForId, todo.id, onOpenNote]);
+  }, [notePopoverOpen, onOpenNote]);
 
   const style = {
     transform: CSS.Transform.toString(sortable.transform),
@@ -461,7 +451,7 @@ function ManagementTodoRow({
           onClick={(e) => {
             e.stopPropagation();
             setNoteTipOpen(false);
-            setNotePopoverOpen((v) => !v);
+            onOpenNote?.(notePopoverOpen ? null : todo.id);
           }}
         >
           <NoteIcon className="h-4 w-4" />

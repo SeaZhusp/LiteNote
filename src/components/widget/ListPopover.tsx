@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { useWindowBlur } from "@/hooks/useWindowBlur";
 import { t, type Locale } from "@/i18n";
 import { db, flushTodoWrites } from "@/lib/db";
 import { DEFAULT_LIST_ID, type TodoListInfo } from "@/lib/lists";
@@ -38,6 +39,12 @@ export function ListPopover({
   const [createName, setCreateName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  useWindowBlur(() => {
+    // 非空名称由输入框失焦时提交，提交失败时保留草稿和错误提示。
+    if ((creating && createName.trim()) || (renamingId && renameDraft.trim())) return;
+    onClose();
+  });
 
   const mk = (key: Parameters<typeof t>[1]) => t(locale, key);
   const displayName = (list: TodoListInfo) => list.name || mk("appName");
@@ -124,6 +131,7 @@ export function ListPopover({
     try {
       await invoke("rename_todo_list", { name, targetId: renamingId });
       setRenamingId(null);
+      if (!document.hasFocus()) onClose();
     } catch (e) {
       setError(String(e));
     } finally {
