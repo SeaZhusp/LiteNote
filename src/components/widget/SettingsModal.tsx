@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { useWindowBlur } from "@/hooks/useWindowBlur";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Locale, LocaleMode } from "@/i18n";
@@ -74,6 +75,8 @@ function CustomSelect<T extends string>({
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useWindowBlur(() => setOpen(false), open);
 
   // 点击外部关闭
   useEffect(() => {

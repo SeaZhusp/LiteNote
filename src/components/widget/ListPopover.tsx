@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { useWindowBlur } from "@/hooks/useWindowBlur";
 import { t, type Locale } from "@/i18n";
 import { db, flushTodoWrites } from "@/lib/db";
 import { DEFAULT_LIST_ID, type TodoListInfo } from "@/lib/lists";
@@ -38,6 +39,9 @@ export function ListPopover({
   const [createName, setCreateName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  // 编辑清单名时保留输入框，由原有的提交和取消逻辑处理。
+  useWindowBlur(onClose, !creating && !renamingId && !busy);
 
   const mk = (key: Parameters<typeof t>[1]) => t(locale, key);
   const displayName = (list: TodoListInfo) => list.name || mk("appName");

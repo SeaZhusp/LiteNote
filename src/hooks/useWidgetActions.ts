@@ -1,7 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { isTauri } from "@tauri-apps/api/core";
-import { TauriEvent } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useCallback, useMemo, useState } from "react";
+import { useWindowBlur } from "./useWindowBlur";
 import type { TodoColorId, RecurrenceType } from "@/types/todo";
 import type { Locale } from "@/i18n";
 import { t } from "@/i18n";
@@ -47,17 +45,11 @@ export function useWidgetActions(locale: Locale) {
   const [copyToPickerFor, setCopyToPickerFor] = useState<string | null>(null);
   const [openNoteForId, setOpenNoteForId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!isTauri()) return;
-    const unlisten = getCurrentWindow()
-      .listen(TauriEvent.WINDOW_BLUR, () => {
-        setMenu(null);
-        setSelectedId(null);
-        setOpenNoteForId(null);
-      })
-      .catch((error) => console.error("[LiteNote] 监听窗口失焦失败:", error));
-    return () => { void unlisten.then((dispose) => dispose?.()); };
-  }, []);
+  useWindowBlur(() => {
+    setMenu(null);
+    setSelectedId(null);
+    setOpenNoteForId(null);
+  });
 
   // ── 派生数据 ──
   const menuTodo = useMemo(
