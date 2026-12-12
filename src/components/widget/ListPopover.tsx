@@ -40,8 +40,11 @@ export function ListPopover({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  // 编辑清单名时保留输入框，由原有的提交和取消逻辑处理。
-  useWindowBlur(onClose, !creating && !renamingId && !busy);
+  useWindowBlur(() => {
+    // 非空名称由输入框失焦时提交，提交失败时保留草稿和错误提示。
+    if ((creating && createName.trim()) || (renamingId && renameDraft.trim())) return;
+    onClose();
+  });
 
   const mk = (key: Parameters<typeof t>[1]) => t(locale, key);
   const displayName = (list: TodoListInfo) => list.name || mk("appName");
@@ -128,6 +131,7 @@ export function ListPopover({
     try {
       await invoke("rename_todo_list", { name, targetId: renamingId });
       setRenamingId(null);
+      if (!document.hasFocus()) onClose();
     } catch (e) {
       setError(String(e));
     } finally {
