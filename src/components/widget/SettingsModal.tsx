@@ -1019,7 +1019,12 @@ export function SettingsModal({
             onChange={(v) => onSetWeekCalendarCollapsed(!v)}
             label={mk("showWeekCalendarSection")}
           />
-          <Switch checked={weekly} onChange={setWeekly} label={mk("groupCompletedByWeek")} />
+          <div>
+            <Switch checked={weekly} onChange={setWeekly} label={mk("groupCompletedByWeek")} />
+            <p className="mt-1 text-xs" style={{ color: "var(--ln-theme-text-secondary)" }}>
+              {mk(weekly ? "weeklyPriorityHint" : "dailyPriorityHint")}
+            </p>
+          </div>
           <div>
             <Switch
               checked={autoSortByPriority}
@@ -1027,7 +1032,7 @@ export function SettingsModal({
               label={mk("autoSortByPriority")}
             />
             <p className="mt-1 text-xs" style={{ color: "var(--ln-theme-text-secondary)" }}>
-              {mk(weekly ? "weeklyPriorityHint" : "autoSortByPriorityHint")}
+              {mk("autoSortByPriorityHint")}
             </p>
           </div>
           <Switch
