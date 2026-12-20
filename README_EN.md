@@ -41,7 +41,7 @@ Most to-do apps pile on features and grow heavy — not ideal for a sticky-on-de
 
 ### Views & efficiency
 
-- **Active / completed views** — Switch between active and completed tasks; completed tasks are grouped by Today, last 3 days, last 7 days, last 30 days and older
+- **Active / completed views** — Completed tasks default to collapsible weeks, Monday through Sunday. Priority sorting ranks tasks across each week, with the latest completion first at each priority. Turn priority sorting off to sort by completion time alone. In Settings → General, turn off Group completed tasks by week to restore Today, last 3 days, last 7 days, last 30 days and older.
 - **Week calendar** — A Monday–Sunday bar with week navigation and click-to-filter. Red dots mark due tasks; orange dots mark overdue ones
 - **Drag & drop** — Reorder tasks, or drag a task onto a calendar day to set its due date (recurring tasks cannot be dropped onto the calendar)
 - **Copy & move** — Copy a task to a specific date or move it to another list from the context menu

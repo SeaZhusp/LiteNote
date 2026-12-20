@@ -34,6 +34,7 @@ export const DEFAULT_SETTINGS = {
   clockCollapsed: true,
   weekCalendarCollapsed: true,
   autoSortByPriority: false,
+  groupCompletedByWeek: true,
   panelOpacity: 0.88,
   localeMode: "system" as LocaleMode,
   alwaysOnTop: false,
@@ -64,6 +65,7 @@ export interface AppSettings {
   readonly clockCollapsed: boolean;
   readonly weekCalendarCollapsed: boolean;
   readonly autoSortByPriority: boolean;
+  readonly groupCompletedByWeek: boolean;
   readonly panelOpacity: number;
   readonly localeMode: LocaleMode;
   readonly alwaysOnTop: boolean;

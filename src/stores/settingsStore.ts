@@ -14,6 +14,7 @@ export interface SettingsState {
   clockCollapsed: boolean;
   weekCalendarCollapsed: boolean;
   autoSortByPriority: boolean;
+  groupCompletedByWeek: boolean;
   panelOpacity: number;
   localeMode: LocaleMode;
   alwaysOnTop: boolean;
@@ -43,6 +44,7 @@ export interface SettingsActions {
   setClockCollapsed: (v: boolean) => void;
   setWeekCalendarCollapsed: (v: boolean) => void;
   setAutoSortByPriority: (v: boolean) => void;
+  setGroupCompletedByWeek: (v: boolean) => void;
   setAlwaysOnTop: (v: boolean) => void;
   setAutoStart: (v: boolean) => void;
   setTheme: (t: ThemeId) => void;
@@ -158,6 +160,19 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         saveSetting("weekCalendarCollapsed", v),
         "saveSetting(weekCalendarCollapsed)",
         (msg) => set({ lastError: msg }),
+        emitSettingsChanged,
+      );
+    },
+
+    setGroupCompletedByWeek: (v) => {
+      set({ groupCompletedByWeek: v });
+      dbWrite(
+        saveSetting("groupCompletedByWeek", v),
+        "saveSetting(groupCompletedByWeek)",
+        (msg) => {
+          set({ lastError: msg });
+          void useSettingsStore.getState().reloadFromDb();
+        },
         emitSettingsChanged,
       );
     },
