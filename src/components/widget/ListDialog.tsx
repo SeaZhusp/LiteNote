@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type SubmitEvent } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { useWindowBlur } from "@/hooks/useWindowBlur";
 import { t, type Locale } from "@/i18n";
 import { db, flushTodoWrites } from "@/lib/db";
 import { DEFAULT_LIST_ID, type TodoListInfo } from "@/lib/lists";
@@ -48,6 +49,8 @@ function ListSelect({
   const [popStyle, setPopStyle] = useState<CSSProperties>({});
   const buttonRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useWindowBlur(() => setOpen(false), open);
 
   const updatePopStyle = useCallback(() => {
     const button = buttonRef.current;

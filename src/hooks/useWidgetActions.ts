@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
+import { useWindowBlur } from "./useWindowBlur";
 import type { TodoColorId, RecurrenceType } from "@/types/todo";
 import type { Locale } from "@/i18n";
 import { t } from "@/i18n";
@@ -43,6 +44,12 @@ export function useWidgetActions(locale: Locale) {
   const [recurrencePicker, setRecurrencePicker] = useState<RecurrencePickerState | null>(null);
   const [copyToPickerFor, setCopyToPickerFor] = useState<string | null>(null);
   const [openNoteForId, setOpenNoteForId] = useState<string | null>(null);
+
+  useWindowBlur(() => {
+    setMenu(null);
+    setSelectedId(null);
+    setOpenNoteForId(null);
+  });
 
   // ── 派生数据 ──
   const menuTodo = useMemo(

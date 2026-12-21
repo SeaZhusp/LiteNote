@@ -40,10 +40,10 @@ interface TodoListProps {
   onToggleCompleted: (id: string) => void;
   /** hover 删除图标点击后请求删除（需二次确认） */
   onRequestDelete: (id: string) => void;
-  /** 由右键菜单触发的「备注与进度」气泡待办 id（null 表示无） */
+  /** 当前打开「备注与进度」气泡的待办 id（null 表示无） */
   openNoteForId?: string | null;
-  /** 关闭备注气泡时回调（用于清空触发源） */
-  onOpenNote?: (id: string) => void;
+  /** 传入待办 id 打开气泡，传入 null 关闭 */
+  onOpenNote?: (id: string | null) => void;
 }
 
 export function TodoList({

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useWindowBlur } from "@/hooks/useWindowBlur";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { resolveLocale, t } from "@/i18n";
@@ -34,6 +35,8 @@ export function ReminderWindow() {
   const [busy, setBusy] = useState(false);
   const snoozeBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useWindowBlur(() => setExpanded(false), expanded);
 
   // 标记 html 根节点为 reminder 模式（用于 index.css 的无边框样式）
   useEffect(() => {
