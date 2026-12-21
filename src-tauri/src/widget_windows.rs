@@ -612,6 +612,50 @@ pub(crate) fn move_todo(
 }
 
 #[tauri::command]
+pub(crate) fn todo_window_at_point(
+    window: WebviewWindow,
+    x: i32,
+    y: i32,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT},
+        };
+
+        let source = window.hwnd().map_err(|e| e.to_string())?;
+        let mut point = POINT { x, y };
+        // Map the source WebView's client pixels to the desktop, then respect native z-order.
+        let hit = unsafe {
+            if !ClientToScreen(source, &mut point).as_bool() {
+                return Err("无法获取拖放位置".into());
+            }
+            let child = WindowFromPoint(point);
+            if child.is_invalid() {
+                return Ok(None);
+            }
+            GetAncestor(child, GA_ROOT)
+        };
+
+        if hit == source {
+            return Ok(Some(window.label().into()));
+        }
+        Ok(window.app_handle().webview_windows().into_iter().find_map(
+            |(label, candidate)| {
+                (list_id(&label).is_some() && candidate.hwnd().ok() == Some(hit)).then_some(label)
+            },
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, x, y);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 pub(crate) fn delete_todo_list(
     window: WebviewWindow,
     source_id: Option<String>,

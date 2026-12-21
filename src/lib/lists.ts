@@ -10,8 +10,14 @@ export interface TodoListInfo {
   name: string;
 }
 
+export function canDragBetweenWindows(): boolean {
+  return isTauri() && /Windows/i.test(navigator.userAgent);
+}
+
 export function currentListId(): string {
-  if (!isTauri()) return DEFAULT_LIST_ID;
-  const label = getCurrentWindow().label;
+  return isTauri() ? listIdForWindow(getCurrentWindow().label) : DEFAULT_LIST_ID;
+}
+
+export function listIdForWindow(label: string): string {
   return label.startsWith("widget-") ? label.slice("widget-".length) : DEFAULT_LIST_ID;
 }

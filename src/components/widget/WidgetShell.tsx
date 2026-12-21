@@ -21,9 +21,10 @@ import { resolveLocale, t } from "@/i18n";
 import { AboutModal } from "./AboutModal";
 import { useWidgetActions } from "@/hooks/useWidgetActions";
 import { useFocusWindowSize } from "@/hooks/useFocusWindowSize";
+import { useTodoWindowDrag } from "@/hooks/useTodoWindowDrag";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useTodoStore } from "@/stores/todoStore";
-import type { TodoColorId } from "@/types/todo";
+import type { TodoColorId, TodoItem } from "@/types/todo";
 import { generateExportContent, saveTxt } from "@/lib/exportTodos";
 import { db } from "@/lib/db";
 import { currentListId, LIST_DIALOG_EVENT, LISTS_EVENT, type TodoListInfo } from "@/lib/lists";
@@ -99,6 +100,13 @@ export function WidgetShell() {
   const [todoView, setTodoView] = useState<"active" | "completed">("active");
   const [showSettings, setShowSettings] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
+
+  const onReceiveTodo = useCallback(({ completed, dueDate }: Pick<TodoItem, "completed" | "dueDate">) => {
+    setTodoView(completed ? "completed" : "active");
+    setSelectedDate((date) => date !== null && (dueDate < date || dueDate > endOfDay(date)) ? null : date);
+  }, []);
+  const { isDropTarget, start: startWindowDrag, drop: dropOnWindow, cancel: cancelWindowDrag } =
+    useTodoWindowDrag(onReceiveTodo);
 
   // 直接获取 setTodoDueDate（拖拽到日历日期时需用）
   const setTodoDueDate = useTodoStore((s) => s.setTodoDueDate);
@@ -321,6 +329,7 @@ export function WidgetShell() {
   );
 
   const detectDragTarget = useCallback<CollisionDetection>((args) => {
+    if (args.active.data.current?.completed) return [];
     const detect = args.pointerCoordinates ? pointerWithin : rectIntersection;
     if (!autoSortByPriority && args.pointerCoordinates) return detect(args);
 
@@ -335,38 +344,51 @@ export function WidgetShell() {
 
   // 拖拽开始：记录被拖的待办
   const handleDragStart = useCallback((event: DragStartEvent) => {
+    startWindowDrag(event.activatorEvent);
     setActiveDragId(String(event.active.id));
-  }, []);
+  }, [startWindowDrag]);
 
-  // 统一拖拽结束处理：排序 or 设置截止日期（循环待办不允许拖到日历改日期）
+  const handleDragCancel = useCallback(() => {
+    cancelWindowDrag();
+    setActiveDragId(null);
+  }, [cancelWindowDrag]);
+
+  // 跨窗口移动优先，本窗口内仍可排序或设置截止日期。
   const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
+    async (event: DragEndEvent) => {
       const { active, over } = event;
       setActiveDragId(null);
 
-      if (!over) return;
-
       const activeId = String(active.id);
-      const overId = String(over.id);
+      const todo = todos.find((t) => t.id === activeId);
+      try {
+        if (!(await dropOnWindow(todo))) return;
+      } catch (error) {
+        useTodoStore.setState({ lastError: String(error) });
+        return;
+      }
+      if (!over || !todo || todo.completed) return;
 
       const overData = over.data.current as { type?: string; date?: number } | undefined;
 
       if (overData?.type === "day" && overData.date) {
         // 循环待办不允许拖到日历修改日期
-        const todo = todos.find((t) => t.id === activeId);
-        if (!todo?.isRecurring) {
+        if (!todo.isRecurring) {
           setTodoDueDate(activeId, endOfDay(overData.date));
           setSelectedDate(overData.date);
         }
       } else if (overData?.type === "todo") {
-        reorderTodos(activeId, overId, autoSortByPriority);
+        reorderTodos(activeId, String(over.id), autoSortByPriority);
       }
     },
-    [setTodoDueDate, reorderTodos, todos, autoSortByPriority],
+    [dropOnWindow, setTodoDueDate, reorderTodos, todos, autoSortByPriority],
   );
 
   return (
     <>
+      {isDropTarget ? (
+        <div aria-hidden className="pointer-events-none absolute inset-0 z-[190] ring-2 ring-inset ring-sky-400" />
+      ) : null}
       {/* Toast 提示（底部居中，错误优先） */}
       {(lastError || lastTodoSuccess) ? (
         <div
@@ -443,7 +465,7 @@ export function WidgetShell() {
           collisionDetection={detectDragTarget}
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
-          onDragCancel={() => setActiveDragId(null)}
+          onDragCancel={handleDragCancel}
         >
           {!clockCollapsed ? <ClockSection locale={locale} /> : null}
 
