@@ -7,6 +7,7 @@ import {
   DEFAULT_SETTINGS,
   type ThemeId,
 } from "@/lib/db";
+import { isWindowShortcut, type ShortcutKey } from "@/lib/shortcuts";
 
 // ──────────────── 类型定义 ────────────────
 
@@ -49,7 +50,7 @@ export interface SettingsActions {
   setReminderMode: (m: "popup" | "system") => void;
   setRemindAdvanceMin: (v: number) => void;
   setFocusMode: (v: boolean) => void;
-  setShortcut: (key: "shortcutToggleWindow" | "shortcutFocusMode" | "shortcutPin", value: string) => void;
+  setShortcut: (key: ShortcutKey, value: string) => void;
   setLocked: (v: boolean) => void;
   setBackgroundImage: (v: string | null) => void;
   /** 供外部同步调用：用 DB 最新值覆盖 store */
@@ -262,14 +263,15 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         },
         () => {
           emitSettingsChanged();
-            invoke("update_shortcuts").catch((e) => {
-              const msg = e instanceof Error ? e.message : String(e);
-              set({ lastError: `快捷键注册失败: ${msg}` });
-              void useSettingsStore.getState().reloadFromDb();
-            });
-          },
-          );
-          },
+          if (isWindowShortcut(key)) return;
+          invoke("update_shortcuts").catch((e) => {
+            const msg = e instanceof Error ? e.message : String(e);
+            set({ lastError: `快捷键注册失败: ${msg}` });
+            void useSettingsStore.getState().reloadFromDb();
+          });
+        },
+      );
+    },
 
           setLocked: (v) => {
           set({ locked: v });

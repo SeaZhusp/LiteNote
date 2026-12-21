@@ -63,7 +63,7 @@ Most to-do apps pile on features and grow heavy — not ideal for a sticky-on-de
 ### Personalization
 
 - **Themes & appearance** — Glass, Dark and Light themes; custom background image and panel opacity from 15% to 100%
-- **Global hotkeys** — Toggle window, Focus mode and always-on-top are all rebindable; leave a shortcut empty to disable it
+- **Shortcuts** — Rebind or clear shortcuts for showing/hiding windows, Focus mode, and always on top. On Windows, only showing/hiding windows works globally
 - **Inline settings** — General, Shortcuts and Sync tabs live inside the main window; language (system / Simplified Chinese / English) and autostart are also configurable
 - **Cross-platform** — Windows (NSIS installer + portable build) and macOS (`.app` / `.dmg`)
 

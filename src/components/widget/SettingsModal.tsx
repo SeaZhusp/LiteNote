@@ -7,6 +7,7 @@ import type { Locale, LocaleMode } from "@/i18n";
 import type { MessageKey } from "@/i18n/messages";
 import { t } from "@/i18n";
 import { flushTodoWrites, type ThemeId } from "@/lib/db";
+import { isMac, isWindows, keyEventToShortcut, shortcutsMatch, type ShortcutKey } from "@/lib/shortcuts";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { webdavGetConfig, webdavSetConfig, webdavTest, webdavSyncNow, webdavRestore, webdavStatus } from "@/lib/webdav";
 
@@ -326,23 +327,6 @@ function SettingsTabs({
 
 /* ──────────── 快捷键编辑 ──────────── */
 
-type ShortcutKey = "shortcutToggleWindow" | "shortcutFocusMode" | "shortcutPin";
-
-/** 判断是否为 macOS */
-declare global {
-  interface NavigatorUAData {
-    platform?: string;
-  }
-
-  interface Navigator {
-    userAgentData?: NavigatorUAData;
-  }
-}
-
-function isMac(): boolean {
-  return navigator.userAgentData?.platform?.toLowerCase().includes("mac") ?? navigator.userAgent.toLowerCase().includes("mac");
-}
-
 /** 将 Tauri 快捷键格式转换为显示格式 */
 function formatShortcutForDisplay(shortcut: string): string {
   return shortcut
@@ -367,38 +351,6 @@ function formatShortcutForDisplay(shortcut: string): string {
       }
     })
     .join(isMac() ? "" : " + ");
-}
-
-/** 将键盘事件转换为 Tauri 快捷键格式 */
-function keyEventToShortcut(e: KeyboardEvent): string | null {
-  const key = e.key;
-
-  // 忽略单独的修饰键
-  if (["Control", "Alt", "Shift", "Meta"].includes(key)) return null;
-
-  // 至少需要一个修饰键
-  if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) return null;
-
-  const parts: string[] = [];
-
-  if (isMac()) {
-    if (e.metaKey) parts.push("CmdOrCtrl");
-    if (e.ctrlKey) parts.push("Control");
-  } else {
-    if (e.ctrlKey) parts.push("CmdOrCtrl");
-    if (e.metaKey) parts.push("Super");
-  }
-  if (e.altKey) parts.push("Alt");
-  if (e.shiftKey) parts.push("Shift");
-
-  // 主键
-  let mainKey: string;
-  if (key === " ") mainKey = "Space";
-  else if (key.length === 1) mainKey = key.toUpperCase();
-  else mainKey = key;
-
-  parts.push(mainKey);
-  return parts.join("+");
 }
 
 function EditableShortcutRow({
@@ -427,6 +379,7 @@ function EditableShortcutRow({
     const handler = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat || e.isComposing) return;
 
       if (e.key === "Escape") {
         setCapturing(false);
@@ -445,7 +398,7 @@ function EditableShortcutRow({
         const state = useSettingsStore.getState();
         const conflict = (
           ["shortcutToggleWindow", "shortcutFocusMode", "shortcutPin"] as ShortcutKey[]
-        ).some((k) => k !== shortcutKey && state[k] === shortcut);
+        ).some((k) => k !== shortcutKey && shortcutsMatch(state[k], shortcut));
         if (conflict) {
           setError(true);
           window.setTimeout(() => setError(false), 1500);
@@ -1118,7 +1071,7 @@ export function SettingsModal({
               clearLabel={mk("shortcutClear")}
             />
             <p className="text-xs pt-1" style={{ color: "var(--ln-theme-text-muted)" }}>
-              {mk("shortcutHint")}
+              {mk(isWindows() ? "shortcutHintWindows" : "shortcutHint")}
             </p>
           </section>
         )}
