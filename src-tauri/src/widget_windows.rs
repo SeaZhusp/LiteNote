@@ -1,18 +1,17 @@
-use std::sync::{mpsc, Mutex};
-#[cfg(target_os = "windows")]
+use std::collections::{HashMap, VecDeque};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
-    AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalRect, Runtime, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
-use tauri_plugin_window_state::AppHandleExt;
 
 use crate::{
     ensure_window_on_screen,
     lists::{self, TodoList, DEFAULT_ID},
-    now_ms, read_setting_bool, read_setting_string, webdav, window_persist_flags, SETTINGS_UPDATED_EVENT,
+    now_ms, read_setting_bool, read_setting_string, webdav, SETTINGS_UPDATED_EVENT,
 };
 
 const WIDGET_PREFIX: &str = "widget-";
@@ -30,7 +29,8 @@ pub(crate) enum ListDialogRequest {
 
 #[derive(Default)]
 pub(crate) struct WidgetState {
-    opening: Mutex<()>,
+    windows: WindowQueue,
+    refresh: Mutex<RefreshState>,
     last_active: Mutex<Option<String>>,
     #[cfg(target_os = "windows")]
     last_blur: Mutex<Option<Instant>>,
@@ -114,14 +114,282 @@ fn get_list<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<TodoList, String
         .ok_or_else(|| "清单不存在或已删除".into())
 }
 
+// Keep a restored list's title reachable when another list occupies its saved spot.
+fn restore_position(
+    bounds: PhysicalRect<i32, u32>,
+    area: PhysicalRect<i32, u32>,
+    others: &[PhysicalRect<i32, u32>],
+    step: i32,
+) -> Option<PhysicalPosition<i32>> {
+    let start = bounds.position;
+    let overlaps = |p: PhysicalPosition<i32>, width, height| {
+        others.iter().any(|other| {
+            crate::overlaps_axis(p.x, width, other.position.x, other.size.width)
+                && crate::overlaps_axis(p.y, height, other.position.y, other.size.height)
+        })
+    };
+    let blocked = |p| overlaps(p, bounds.size.width.min(3 * step as u32), step as u32);
+    if !blocked(start) {
+        return None;
+    }
+    let max_x = area
+        .position
+        .x
+        .saturating_add_unsigned(area.size.width.saturating_sub(bounds.size.width));
+    let max_y = area
+        .position
+        .y
+        .saturating_add_unsigned(area.size.height.saturating_sub(bounds.size.height));
+    let fit = |x: i32, y: i32| {
+        PhysicalPosition::new(
+            x.clamp(area.position.x, max_x),
+            y.clamp(area.position.y, max_y),
+        )
+    };
+    let candidates = others.iter().flat_map(|r| {
+        [
+            fit(r.position.x.saturating_add_unsigned(r.size.width), start.y),
+            fit(
+                r.position.x.saturating_sub_unsigned(bounds.size.width),
+                start.y,
+            ),
+            fit(start.x, r.position.y.saturating_add_unsigned(r.size.height)),
+            fit(
+                start.x,
+                r.position.y.saturating_sub_unsigned(bounds.size.height),
+            ),
+        ]
+    });
+    candidates
+        .filter(|&p| !blocked(p))
+        .min_by_key(|&p| {
+            let distance = p.x.abs_diff(start.x).saturating_add(p.y.abs_diff(start.y));
+            (overlaps(p, bounds.size.width, bounds.size.height), distance)
+        })
+        .or_else(|| {
+            // A crowded desktop can still accommodate staggered title bars.
+            [step, -step]
+                .into_iter()
+                .map(|d| fit(start.x.saturating_add(d), start.y.saturating_add(d)))
+                .find(|p| {
+                    others
+                        .iter()
+                        .all(|r| p.y.abs_diff(r.position.y) >= step as u32)
+                })
+        })
+}
+
+fn separate_restored_list<R: Runtime>(window: &WebviewWindow<R>) -> Option<()> {
+    let rect = |w: &WebviewWindow<R>| {
+        Some(PhysicalRect {
+            position: w.outer_position().ok()?,
+            size: w.outer_size().ok()?,
+        })
+    };
+    let monitor = window.current_monitor().ok()??;
+    let others: Vec<_> = window
+        .app_handle()
+        .webview_windows()
+        .into_iter()
+        .filter(|(key, w)| {
+            key != window.label()
+                && list_id(key).is_some()
+                && w.is_visible().unwrap_or(false)
+                && !w.is_minimized().unwrap_or(false)
+        })
+        .filter_map(|(_, w)| rect(&w))
+        .collect();
+    let step = (32.0 * window.scale_factor().ok()?).round() as i32;
+    let position = restore_position(rect(window)?, *monitor.work_area(), &others, step)?;
+    window.set_position(position).ok()
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    fn rect(x: i32, y: i32, w: u32, h: u32) -> PhysicalRect<i32, u32> {
+        PhysicalRect {
+            position: PhysicalPosition::new(x, y),
+            size: tauri::PhysicalSize::new(w, h),
+        }
+    }
+
+    #[test]
+    fn leaves_clear_title_in_place() {
+        let saved = rect(100, 100, 360, 620);
+        assert_eq!(
+            restore_position(
+                saved,
+                rect(0, 0, 1920, 1080),
+                &[rect(100, 250, 360, 620)],
+                32
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clears_overlapping_list_on_secondary_monitor() {
+        let saved = rect(-2390, 128, 615, 662);
+        let other = rect(-2398, 126, 613, 850);
+        assert_eq!(
+            restore_position(saved, rect(-2560, 0, 2560, 1440), &[other], 48),
+            Some(PhysicalPosition::new(-1785, 128))
+        );
+    }
+
+    #[test]
+    fn staggers_titles_on_small_screen() {
+        let saved = rect(0, 0, 360, 620);
+        assert_eq!(
+            restore_position(saved, rect(0, 0, 400, 680), &[saved], 32),
+            Some(PhysicalPosition::new(32, 32))
+        );
+    }
+}
+
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
+type WindowTask = Box<dyn FnOnce() + Send>;
+
+#[derive(Default, Clone)]
+struct WindowQueue(Arc<Mutex<HashMap<String, VecDeque<WindowTask>>>>);
+
+impl WindowQueue {
+    // Only the queue bookkeeping is shared. WebView creation can block inside the OS,
+    // so run one worker per busy list and bound the caller's wait, including queue time.
+    fn run(
+        &self,
+        id: &str,
+        timeout: Duration,
+        work: impl FnOnce(Instant) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let (tx, rx) = mpsc::channel();
+        let task: WindowTask = Box::new(move || {
+            if Instant::now() < deadline {
+                let _ = tx.send(work(deadline));
+            }
+        });
+        {
+            let mut queues = self.0.lock().unwrap();
+            if let Some(queue) = queues.get_mut(id) {
+                queue.push_back(task);
+            } else {
+                queues.insert(id.into(), VecDeque::new());
+                let worker = self.clone();
+                let key = id.to_owned();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("list-window".into())
+                    .spawn(move || worker.drain(key, task))
+                {
+                    queues.remove(id);
+                    return Err(error.to_string());
+                }
+            }
+        }
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| {
+                let message = format!("清单窗口 {id} 等待失败 ({timeout:?}): {error}");
+                eprintln!("[LiteNote] {message}");
+                message
+            })?
+    }
+
+    fn drain(&self, id: String, mut task: WindowTask) {
+        loop {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                eprintln!("[LiteNote] 清单窗口任务异常: {id}");
+            }
+            let mut queues = self.0.lock().unwrap();
+            match queues.get_mut(&id).and_then(VecDeque::pop_front) {
+                Some(next) => task = next,
+                None => {
+                    queues.remove(&id);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn a_stalled_list_does_not_block_other_windows_or_run_expired_actions() {
+        let windows = WindowQueue::default();
+        let worker = windows.clone();
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (ran, check) = mpsc::channel();
+        let first = std::thread::spawn(move || {
+            worker.run("first", Duration::from_secs(4), move |_| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(())
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        windows
+            .run("second", Duration::from_secs(1), |_| Ok(()))
+            .unwrap();
+        assert!(windows
+            .run("first", Duration::from_millis(50), move |_| {
+                ran.send(()).unwrap();
+                Ok(())
+            })
+            .is_err());
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        windows
+            .run("first", Duration::from_secs(1), |_| Ok(()))
+            .unwrap();
+        assert!(matches!(
+            check.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn a_timed_out_worker_can_finish_and_release_its_queue() {
+        let windows = WindowQueue::default();
+        let (release, wait) = mpsc::channel();
+        assert!(windows
+            .run("first", Duration::from_millis(100), move |_| {
+                let _ = wait.recv_timeout(Duration::from_secs(2));
+                Ok(())
+            })
+            .is_err());
+        let _ = release.send(());
+        windows
+            .run("first", Duration::from_secs(1), |_| Ok(()))
+            .unwrap();
+    }
+}
+
+fn window_job<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    work: impl FnOnce(&AppHandle<R>, &TodoList, Instant) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let handle = app.clone();
+    let key = id.to_owned();
+    app.state::<WidgetState>()
+        .windows
+        .run(id, WINDOW_TIMEOUT, move |deadline| {
+            let list = get_list(&handle, &key)?;
+            work(&handle, &list, deadline)
+        })
+}
+
 fn display<R: Runtime>(
     app: &AppHandle<R>,
     list: &TodoList,
     focus: bool,
     cascade: bool,
+    deadline: Instant,
 ) -> Result<(), String> {
-    let state = app.state::<WidgetState>();
-    let _opening = state.opening.lock().map_err(|_| "窗口任务锁不可用")?;
     let origin = cascade
         .then(|| app.get_webview_window(&label(&active_id(app))))
         .flatten();
@@ -150,12 +418,20 @@ fn display<R: Runtime>(
         window
     };
 
+    let restoring = list.visibility.is_some_and(|state| state.hidden);
     // Created on a worker so WebView2 can pump the main event loop during creation.
     // The plugin's ready callback is already queued before we show the window.
+    if Instant::now() >= deadline {
+        return Err("创建窗口超时".into());
+    }
     let (send, receive) = mpsc::channel();
     let shown = window.clone();
     window
         .run_on_main_thread(move || {
+            if Instant::now() >= deadline {
+                let _ = send.send(Err("显示窗口超时".into()));
+                return;
+            }
             if let Some(origin) = origin {
                 if let (Ok(position), Ok(scale)) = (origin.outer_position(), origin.scale_factor())
                 {
@@ -166,32 +442,59 @@ fn display<R: Runtime>(
                     ));
                 }
             }
+            if shown.is_minimized().unwrap_or(false) {
+                let _ = shown.unminimize();
+            }
             ensure_window_on_screen(&shown);
+            if restoring {
+                separate_restored_list(&shown);
+            }
             let result = shown
                 .show()
                 .map(|()| {
-                    let _ = shown.unminimize();
                     if focus {
                         let _ = shown.set_focus();
                     }
                 })
                 .map_err(|e| e.to_string());
-            let _ = rebuild_tray(shown.app_handle());
+            schedule_tray(shown.app_handle());
             let _ = send.send(result);
         })
         .map_err(|e| e.to_string())?;
-    receive.recv().map_err(|e| e.to_string())?
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|e| format!("等待窗口显示失败: {e}"))?
 }
 
-fn show<R: Runtime>(app: &AppHandle<R>, id: &str, cascade: bool) -> Result<(), String> {
-    let list = get_list(app, id)?;
-    display(app, &list, true, cascade)?;
-    set_widget_bool(app, id, "widgetVisible", true)?;
-    if list.visibility.is_some_and(|state| state.hidden) {
-        lists::set_hidden(&lists::db(app)?, id, false)?;
+fn persist_visibility<R: Runtime>(
+    app: &AppHandle<R>,
+    list: &TodoList,
+    hidden: bool,
+) -> Result<(), String> {
+    let mut conn = lists::db(app)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(lists::db_error)?;
+    let sync = hidden || list.visibility.is_some_and(|state| state.hidden);
+    if sync {
+        lists::set_hidden(&tx, &list.id, hidden)?;
+    }
+    tx.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        rusqlite::params![window_key(&list.id, "widgetVisible"), if hidden { "false" } else { "true" }],
+    ).map_err(lists::db_error)?;
+    tx.commit().map_err(lists::db_error)?;
+    if sync {
         webdav::queue_sync_after_write(app);
     }
     Ok(())
+}
+
+fn show<R: Runtime>(app: &AppHandle<R>, id: &str, cascade: bool) -> Result<(), String> {
+    window_job(app, id, move |app, list, deadline| {
+        display(app, list, true, cascade, deadline)?;
+        persist_visibility(app, list, false)
+    })
 }
 
 pub(crate) fn restore_visible<R: Runtime>(
@@ -204,18 +507,30 @@ pub(crate) fn restore_visible<R: Runtime>(
         .into_iter()
         .filter(|list| {
             !list.deleted
-                && list.visibility.map(|state| !state.hidden).unwrap_or_else(|| read_setting_bool(
-                    &conn,
-                    &window_key(&list.id, "widgetVisible"),
-                    list.id == DEFAULT_ID,
-                ))
+                && list
+                    .visibility
+                    .map(|state| !state.hidden)
+                    .unwrap_or_else(|| {
+                        read_setting_bool(
+                            &conn,
+                            &window_key(&list.id, "widgetVisible"),
+                            list.id == DEFAULT_ID,
+                        )
+                    })
         })
         .collect();
     if visible.is_empty() && fallback {
         return show(app, DEFAULT_ID, false);
     }
     for (index, list) in visible.iter().enumerate() {
-        display(app, list, index == 0, false)?;
+        if let Err(error) = window_job(app, &list.id, move |app, current, deadline| {
+            if !current.visibility.is_some_and(|v| v.hidden) {
+                display(app, current, index == 0, false, deadline)?;
+            }
+            Ok(())
+        }) {
+            eprintln!("[LiteNote] 恢复清单 {} 失败: {error}", list.id);
+        }
     }
     Ok(())
 }
@@ -232,13 +547,11 @@ pub(crate) fn toggle_visible<R: Runtime>(app: &AppHandle<R>) -> Result<(), Strin
     }
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        if let Err(error) = handle.save_window_state(window_persist_flags()) {
-            eprintln!("[LiteNote] 保存窗口状态失败: {error}");
-        }
+        // The window-state plugin tracks move/resize events and flushes on exit.
         for window in visible {
             let _ = window.hide();
         }
-        let _ = rebuild_tray(&handle);
+        schedule_tray(&handle);
     })
     .map_err(|e| e.to_string())
 }
@@ -257,14 +570,15 @@ pub(crate) fn schedule_action<R: Runtime>(
 
 fn hide<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
     let id = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
-    let app = window.app_handle();
-    app.save_window_state(window_persist_flags())
-        .map_err(|e| e.to_string())?;
-    window.hide().map_err(|e| e.to_string())?;
-    lists::set_hidden(&lists::db(app)?, id, true)?;
-    webdav::queue_sync_after_write(app);
-    let _ = rebuild_tray(app);
-    set_widget_bool(app, id, "widgetVisible", false)
+    let window = window.clone();
+    let app = window.app_handle().clone();
+    window_job(&app, id, move |app, list, _| {
+        // Persist before hiding so a failed write leaves the list accessible.
+        persist_visibility(app, list, true)?;
+        window.hide().map_err(|e| e.to_string())?;
+        schedule_tray(app);
+        Ok(())
+    })
 }
 
 pub(crate) fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) {
@@ -288,7 +602,7 @@ pub(crate) fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &Win
             }
             *last_active = Some(id.into());
             drop(last_active);
-            let _ = rebuild_tray(app);
+            schedule_tray(app);
         }
         #[cfg(target_os = "windows")]
         WindowEvent::Focused(false) => {
@@ -297,9 +611,7 @@ pub(crate) fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &Win
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             if let Some(w) = app.get_webview_window(window.label()) {
-                if let Err(error) = hide(&w) {
-                    eprintln!("[LiteNote] 隐藏窗口失败: {error}");
-                }
+                schedule_action(app, move |_| hide(&w));
             }
         }
         _ => {}
@@ -401,7 +713,8 @@ fn apply_setting<R: Runtime>(
             serde_json::json!({"source": "rust", "ts": now_ms()}),
         );
     }
-    rebuild_tray(app)
+    schedule_tray(app);
+    Ok(())
 }
 
 pub(crate) fn toggle_setting<R: Runtime>(app: &AppHandle<R>, key: &str) -> Result<(), String> {
@@ -430,10 +743,6 @@ fn request_list_dialog<R: Runtime>(
 
 pub(crate) fn on_tray_menu<R: Runtime>(app: &AppHandle<R>, event: &str) -> Result<(), String> {
     match event {
-        "tray_quit" => {
-            app.exit(0);
-            Ok(())
-        }
         "tray_show" => restore_visible(app, true),
         "tray_new_list" => request_list_dialog(app, ListDialogRequest::Create),
         "tray_delete_list" => request_list_dialog(app, ListDialogRequest::Delete),
@@ -443,7 +752,7 @@ pub(crate) fn on_tray_menu<R: Runtime>(app: &AppHandle<R>, event: &str) -> Resul
         _ => {
             if let Some(id) = event.strip_prefix("tray_list_") {
                 show(app, id, false).inspect_err(|_| {
-                    let _ = rebuild_tray(app);
+                    schedule_tray(app);
                 })?;
             }
             Ok(())
@@ -451,11 +760,12 @@ pub(crate) fn on_tray_menu<R: Runtime>(app: &AppHandle<R>, event: &str) -> Resul
     }
 }
 
-pub(crate) fn refresh_lists<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+fn refresh_lists<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let windows = app.webview_windows();
     let conn = lists::db(app)?;
     let chinese = is_zh(&conn);
     let lists = lists::read_lists(&conn).map_err(lists::db_error)?;
-    for (label, window) in app.webview_windows() {
+    for (label, window) in windows {
         if let Some(id) = list_id(&label) {
             if let Some(list) = lists.iter().find(|list| list.id == id && !list.deleted) {
                 let _ = window.set_title(list_title(list, chinese));
@@ -465,62 +775,113 @@ pub(crate) fn refresh_lists<R: Runtime>(app: &AppHandle<R>) -> Result<(), String
         }
     }
     let _ = app.emit(lists::LISTS_EVENT, ());
-    rebuild_tray(app)
+    Ok(())
+}
+
+#[derive(Default)]
+struct RefreshState {
+    running: bool,
+    tray: bool,
+    lists: bool,
+}
+
+// Merge bursts from focus changes and sync. Never hold the mutex across Tauri calls.
+fn schedule_refresh<R: Runtime>(app: &AppHandle<R>, lists: bool) {
+    let state = app.state::<WidgetState>();
+    let mut pending = state.refresh.lock().unwrap();
+    pending.tray = true;
+    pending.lists |= lists;
+    if pending.running {
+        return;
+    }
+    pending.running = true;
+    drop(pending);
+    schedule_action(app, |app| {
+        let state = app.state::<WidgetState>();
+        loop {
+            let lists = {
+                let mut pending = state.refresh.lock().unwrap();
+                if !pending.tray {
+                    pending.running = false;
+                    return Ok(());
+                }
+                pending.tray = false;
+                std::mem::take(&mut pending.lists)
+            };
+            if lists {
+                if let Err(error) = refresh_lists(app) {
+                    eprintln!("[LiteNote] 更新清单失败: {error}");
+                }
+            }
+            if let Err(error) = rebuild_tray(app) {
+                eprintln!("[LiteNote] 更新托盘失败: {error}");
+            }
+        }
+    });
+}
+
+fn schedule_tray<R: Runtime>(app: &AppHandle<R>) {
+    schedule_refresh(app, false);
 }
 
 pub(crate) fn schedule_list_refresh<R: Runtime>(app: &AppHandle<R>) {
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Err(error) = refresh_lists(&handle) {
-            eprintln!("[LiteNote] 更新清单窗口失败: {error}");
-        }
-    });
+    schedule_refresh(app, true);
 }
 
-pub(crate) fn schedule_visibility_refresh<R: Runtime>(app: &AppHandle<R>, changed_ids: Vec<String>) {
-    if changed_ids.is_empty() {
-        return;
-    }
-    schedule_action(app, move |app| {
-        let lists = lists::read_lists(&lists::db(app)?).map_err(lists::db_error)?;
-        for list in lists.iter().filter(|list| !list.deleted && changed_ids.contains(&list.id)) {
-            let Some(state) = list.visibility else { continue };
-            let window = app.get_webview_window(&label(&list.id));
-            if state.hidden {
-                if let Some(window) = window {
-                    window.hide().map_err(|error| error.to_string())?;
+pub(crate) fn schedule_visibility_refresh<R: Runtime>(
+    app: &AppHandle<R>,
+    changed_ids: Vec<String>,
+) {
+    for id in changed_ids {
+        schedule_action(app, move |app| {
+            window_job(app, &id, |app, list, deadline| {
+                let Some(state) = list.visibility else {
+                    return Ok(());
+                };
+                let window = app.get_webview_window(&label(&list.id));
+                if state.hidden {
+                    if let Some(window) = window {
+                        window.hide().map_err(|error| error.to_string())?;
+                        schedule_tray(app);
+                    }
+                } else if !window.is_some_and(|window| window.is_visible().unwrap_or(false)) {
+                    display(app, list, false, false, deadline)?;
                 }
-            } else if !window.is_some_and(|window| window.is_visible().unwrap_or(false)) {
-                display(app, list, false, false)?;
-            }
-        }
-        rebuild_tray(app)
-    });
+                Ok(())
+            })
+        });
+    }
 }
 
 #[tauri::command]
-pub(crate) fn hide_widget_window(window: WebviewWindow) -> Result<(), String> {
-    hide(&window)
+pub(crate) async fn hide_widget_window(window: WebviewWindow) -> Result<(), String> {
+    crate::background(move || hide(&window)).await
 }
 
 #[tauri::command]
-pub(crate) fn set_focus_mode(window: WebviewWindow, enabled: bool) -> Result<(), String> {
-    apply_setting(
-        window.app_handle(),
-        list_id(window.label()).ok_or("当前窗口不是待办清单")?,
-        "focusMode",
-        enabled,
-    )
+pub(crate) async fn set_focus_mode(window: WebviewWindow, enabled: bool) -> Result<(), String> {
+    crate::background(move || {
+        apply_setting(
+            window.app_handle(),
+            list_id(window.label()).ok_or("当前窗口不是待办清单")?,
+            "focusMode",
+            enabled,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn set_always_on_top(window: WebviewWindow, enabled: bool) -> Result<(), String> {
-    apply_setting(
-        window.app_handle(),
-        list_id(window.label()).ok_or("当前窗口不是待办清单")?,
-        "alwaysOnTop",
-        enabled,
-    )
+pub(crate) async fn set_always_on_top(window: WebviewWindow, enabled: bool) -> Result<(), String> {
+    crate::background(move || {
+        apply_setting(
+            window.app_handle(),
+            list_id(window.label()).ok_or("当前窗口不是待办清单")?,
+            "alwaysOnTop",
+            enabled,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -537,12 +898,15 @@ pub(crate) fn take_list_dialog_request(window: WebviewWindow) -> Option<ListDial
 }
 
 #[tauri::command]
-pub(crate) fn update_tray_locale(app: AppHandle, chinese: bool) -> Result<(), String> {
-    if read_setting_bool(&lists::db(&app)?, "trayLocaleIsChinese", true) != chinese {
-        set_widget_bool(&app, DEFAULT_ID, "trayLocaleIsChinese", chinese)?;
-    }
-    schedule_list_refresh(&app);
-    Ok(())
+pub(crate) async fn update_tray_locale(app: AppHandle, chinese: bool) -> Result<(), String> {
+    crate::background(move || {
+        if read_setting_bool(&lists::db(&app)?, "trayLocaleIsChinese", true) != chinese {
+            set_widget_bool(&app, DEFAULT_ID, "trayLocaleIsChinese", chinese)?;
+        }
+        schedule_list_refresh(&app);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -566,49 +930,55 @@ pub(crate) async fn create_todo_list(app: AppHandle, name: String) -> Result<(),
 }
 
 #[tauri::command]
-pub(crate) fn show_todo_list(app: AppHandle, list_id: String) -> Result<(), String> {
-    if !lists::active(&lists::db(&app)?, &list_id).map_err(lists::db_error)? {
-        return Err("清单不存在或已删除".into());
-    }
-    show(&app, &list_id, false)
+pub(crate) async fn show_todo_list(app: AppHandle, list_id: String) -> Result<(), String> {
+    // A hidden list may have no WebView after restart. Creation needs the UI thread free.
+    tauri::async_runtime::spawn_blocking(move || show(&app, &list_id, false))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn rename_todo_list(
+pub(crate) async fn rename_todo_list(
     window: WebviewWindow,
     name: String,
     target_id: Option<String>,
 ) -> Result<(), String> {
-    let current = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
-    let id = target_id.as_deref().unwrap_or(current);
-    let app = window.app_handle();
-    let name = lists::name(&name)?;
-    let changed = lists::db(app)?
-        .execute(
-            "UPDATE lists SET name=?2,updated_at=MAX(?3,updated_at+1) WHERE id=?1 AND deleted=0",
-            rusqlite::params![id, name, now_ms()],
-        )
-        .map_err(lists::db_error)?;
-    if changed == 0 {
-        return Err("清单不存在或已删除".into());
-    }
-    webdav::queue_sync_after_write(app);
-    schedule_list_refresh(app);
-    Ok(())
+    crate::background(move || {
+        let current = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
+        let id = target_id.as_deref().unwrap_or(current);
+        let app = window.app_handle();
+        let name = lists::name(&name)?;
+        let changed = lists::db(app)?
+            .execute(
+                "UPDATE lists SET name=?2,updated_at=MAX(?3,updated_at+1) WHERE id=?1 AND deleted=0",
+                rusqlite::params![id, name, now_ms()],
+            )
+            .map_err(lists::db_error)?;
+        if changed == 0 {
+            return Err("清单不存在或已删除".into());
+        }
+        webdav::queue_sync_after_write(app);
+        schedule_list_refresh(app);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn move_todo(
+pub(crate) async fn move_todo(
     window: WebviewWindow,
     todo_id: String,
     target_id: String,
 ) -> Result<(), String> {
-    let source = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
-    let app = window.app_handle();
-    lists::move_todo_in_db(&mut lists::db(app)?, &todo_id, source, &target_id)?;
-    webdav::queue_sync_after_write(app);
-    lists::notify_todos(app, Some(&[source, &target_id]));
-    Ok(())
+    crate::background(move || {
+        let source = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
+        let app = window.app_handle();
+        lists::move_todo_in_db(&mut lists::db(app)?, &todo_id, source, &target_id)?;
+        webdav::queue_sync_after_write(app);
+        lists::notify_todos(app, Some(&[source, &target_id]));
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -642,11 +1012,13 @@ pub(crate) fn todo_window_at_point(
         if hit == source {
             return Ok(Some(window.label().into()));
         }
-        Ok(window.app_handle().webview_windows().into_iter().find_map(
-            |(label, candidate)| {
+        Ok(window
+            .app_handle()
+            .webview_windows()
+            .into_iter()
+            .find_map(|(label, candidate)| {
                 (list_id(&label).is_some() && candidate.hwnd().ok() == Some(hit)).then_some(label)
-            },
-        ))
+            }))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -656,19 +1028,22 @@ pub(crate) fn todo_window_at_point(
 }
 
 #[tauri::command]
-pub(crate) fn delete_todo_list(
+pub(crate) async fn delete_todo_list(
     window: WebviewWindow,
     source_id: Option<String>,
     target_id: Option<String>,
 ) -> Result<(), String> {
-    let current = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
-    let source = source_id.as_deref().unwrap_or(current);
-    let app = window.app_handle();
-    lists::delete_list_in_db(&mut lists::db(app)?, source, target_id.as_deref())?;
-    webdav::queue_sync_after_write(app);
-    if let Some(target) = target_id.as_deref() {
-        lists::notify_todos(app, Some(&[source, target]));
-    }
-    schedule_list_refresh(app);
-    Ok(())
+    crate::background(move || {
+        let current = list_id(window.label()).ok_or("当前窗口不是待办清单")?;
+        let source = source_id.as_deref().unwrap_or(current);
+        let app = window.app_handle();
+        lists::delete_list_in_db(&mut lists::db(app)?, source, target_id.as_deref())?;
+        webdav::queue_sync_after_write(app);
+        if let Some(target) = target_id.as_deref() {
+            lists::notify_todos(app, Some(&[source, target]));
+        }
+        schedule_list_refresh(app);
+        Ok(())
+    })
+    .await
 }
