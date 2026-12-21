@@ -3,6 +3,7 @@ import Database from "@tauri-apps/plugin-sql";
 import type { TodoItem } from "@/types/todo";
 import type { LocaleMode } from "@/i18n";
 import { currentListId, DEFAULT_LIST_ID } from "@/lib/lists";
+import { parsePriorityColors, type TodoPriorityColors, type TodoPriorityRingWidth } from "@/lib/todoImportanceColors";
 
 const DB_NAME = "sqlite:litenote.db";
 
@@ -39,6 +40,8 @@ export const DEFAULT_SETTINGS = {
   alwaysOnTop: false,
   autoStart: true,
   theme: "glass" as ThemeId,
+  todoPriorityRingWidth: 1 as TodoPriorityRingWidth,
+  todoPriorityColors: {} as TodoPriorityColors,
   reminderMode: "popup" as "popup" | "system",
   /** 提醒提前量（分钟），默认 15 分钟 */
   remindAdvanceMin: 15,
@@ -69,6 +72,8 @@ export interface AppSettings {
   readonly alwaysOnTop: boolean;
   readonly autoStart: boolean;
   readonly theme: ThemeId;
+  readonly todoPriorityRingWidth: TodoPriorityRingWidth;
+  readonly todoPriorityColors: TodoPriorityColors;
   readonly reminderMode: "popup" | "system";
   readonly remindAdvanceMin: number;
   readonly focusMode: boolean;
@@ -250,6 +255,12 @@ export async function loadSettings(): Promise<AppSettings> {
       result[key] = row.value;
     }
   }
+  const storedWidth = result.todoPriorityRingWidth;
+  const width = storedWidth && typeof storedWidth === "object" && "width" in storedWidth
+    ? storedWidth.width
+    : storedWidth;
+  result.todoPriorityRingWidth = width === 2 || width === 3 ? width : DEFAULT_SETTINGS.todoPriorityRingWidth;
+  result.todoPriorityColors = parsePriorityColors(result.todoPriorityColors);
   return result as unknown as AppSettings;
 }
 

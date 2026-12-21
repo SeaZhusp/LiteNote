@@ -266,6 +266,42 @@ mod tests {
         sync(&mut windows, &remote, true, |_, _, _| {}).unwrap();
         sync(&mut android, &remote, false, |_, _, _| {}).unwrap();
         sync(&mut windows, &remote, false, |_, _, _| {}).unwrap();
+
+        // Each client edits a different priority before seeing the other client's edit.
+        super::super::write_setting(&windows, "todoPriorityColors", r##"{"attention":{"color":"#ffff00","updated_at":10}}"##).unwrap();
+        super::super::write_setting(&windows, "todoPriorityRingWidth", r#"{"width":3,"updated_at":10}"#).unwrap();
+        super::super::write_setting(&android, "todoPriorityColors", r##"{"urgent":{"color":"#ff0000","updated_at":11}}"##).unwrap();
+        sync(&mut windows, &remote, false, |lists, todos, _| assert!(!lists && !todos)).unwrap();
+        sync(&mut android, &remote, false, |lists, todos, _| assert!(!lists && !todos)).unwrap();
+        sync(&mut windows, &remote, false, |lists, todos, _| assert!(!lists && !todos)).unwrap();
+        let read_preference = |db: &Connection, key| {
+            serde_json::from_str::<serde_json::Value>(&read_setting_string(db, key, "")).unwrap()
+        };
+        let read_palette = |db: &Connection| read_preference(db, "todoPriorityColors");
+        let read_width = |db: &Connection| read_preference(db, "todoPriorityRingWidth")["width"].as_u64().unwrap();
+        assert_eq!(read_palette(&windows), read_palette(&android));
+        assert_eq!(read_palette(&windows)["urgent"]["color"], "#ff0000");
+        assert_eq!(read_palette(&android)["attention"]["color"], "#ffff00");
+        assert_eq!(read_width(&android), 3);
+
+        let mut newcomer = Connection::open_in_memory().unwrap();
+        lists::migrate(&mut newcomer).unwrap();
+        assert!(read_setting_string(&newcomer, "todoPriorityRingWidth", "").is_empty());
+        sync(&mut newcomer, &remote, false, |_, _, _| {}).unwrap();
+        assert_eq!(read_palette(&newcomer), read_palette(&windows));
+        assert_eq!(read_width(&newcomer), 3);
+
+        super::super::write_setting(&android, "todoPriorityColors", r##"{
+            "attention":{"color":null,"updated_at":12},"urgent":{"color":"#ff0000","updated_at":11}
+        }"##).unwrap();
+        sync(&mut android, &remote, false, |_, _, _| {}).unwrap();
+        super::super::write_setting(&windows, "todoPriorityRingWidth", r#"{"width":1,"updated_at":13}"#).unwrap();
+        sync(&mut windows, &remote, false, |_, _, _| {}).unwrap();
+        sync(&mut newcomer, &remote, false, |_, _, _| {}).unwrap();
+        assert!(read_palette(&windows)["attention"]["color"].is_null());
+        assert!(read_palette(&newcomer)["attention"]["color"].is_null());
+        assert_eq!(read_width(&newcomer), 1);
+
         lists::set_hidden(&android, lists::DEFAULT_ID, true).unwrap();
         sync(&mut android, &remote, false, |_, _, _| {}).unwrap();
         sync(&mut windows, &remote, false, |lists, todos, visibility| {
@@ -303,7 +339,7 @@ mod tests {
         let mut end = TcpStream::connect(Url::parse(&remote.base).unwrap().socket_addrs(|| None).unwrap()[0]).unwrap();
         end.write_all(b"END / HTTP/1.1\r\n\r\n").unwrap();
         let cloud = server.join().unwrap();
-        assert_eq!(cloud.len(), 3);
+        assert_eq!(cloud.len(), 4);
         assert_eq!(cloud["/dav/LiteNote/litenote.v2.json"], legacy);
     }
 

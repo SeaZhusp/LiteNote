@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -6,10 +6,13 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Locale, LocaleMode } from "@/i18n";
 import type { MessageKey } from "@/i18n/messages";
 import { t } from "@/i18n";
-import { flushTodoWrites, type ThemeId } from "@/lib/db";
+import { DEFAULT_SETTINGS, flushTodoWrites, type ThemeId } from "@/lib/db";
 import { isMac, isWindows, keyEventToShortcut, shortcutsMatch, type ShortcutKey } from "@/lib/shortcuts";
+import { TODO_COLOR_IMPORTANCE_ORDER, TODO_COLOR_LABEL, completedCheckColor, todoColorToken, type TodoPriorityRingWidth } from "@/lib/todoImportanceColors";
 import { useSettingsStore } from "@/stores/settingsStore";
+import type { TodoColorId } from "@/types/todo";
 import { webdavGetConfig, webdavSetConfig, webdavTest, webdavSyncNow, webdavRestore, webdavStatus } from "@/lib/webdav";
+import { TodoCompletionMark } from "./TodoRow";
 
 interface SettingsModalProps {
   open: boolean;
@@ -42,7 +45,7 @@ interface SettingsModalProps {
 function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
   return (
     <label className="flex items-center justify-between cursor-pointer">
-      <span style={{ color: "var(--ln-theme-text)" }} className="text-sm">{label}</span>
+      <span style={{ color: "var(--ln-settings-text)" }} className="text-sm">{label}</span>
       <button
         type="button"
         role="switch"
@@ -104,33 +107,52 @@ function CustomSelect<T extends string>({
 
   const curLabel = options.find((o) => o.value === value)?.label ?? "";
 
-  // 计算下拉面板位置
-  const getPopStyle = useCallback((): React.CSSProperties => {
-    if (!btnRef.current) return {};
-    const rect = btnRef.current.getBoundingClientRect();
-    return {
-      position: "fixed",
-      top: rect.bottom + 2,
-      left: rect.left,
-      width: rect.width,
-      zIndex: 60,
+  useLayoutEffect(() => {
+    const button = btnRef.current;
+    const list = listRef.current;
+    if (!open || !button || !list) return;
+
+    const position = () => {
+      const rect = button.getBoundingClientRect();
+      const gap = 2;
+      const inset = 4;
+      const spaceBelow = window.innerHeight - rect.bottom - gap - inset;
+      const spaceAbove = rect.top - gap - inset;
+      list.style.left = `${rect.left}px`;
+      list.style.width = `${rect.width}px`;
+      const openAbove = list.scrollHeight > spaceBelow && spaceAbove > spaceBelow;
+      list.style.top = openAbove ? "auto" : `${rect.bottom + gap}px`;
+      list.style.bottom = openAbove ? `${window.innerHeight - rect.top + gap}px` : "auto";
+      list.style.maxHeight = `${Math.max(0, openAbove ? spaceAbove : spaceBelow)}px`;
     };
-  }, []);
+    const closeOnScroll = (event: Event) => {
+      if (event.target !== list) setOpen(false);
+    };
+    position();
+    window.addEventListener("resize", position);
+    window.addEventListener("scroll", closeOnScroll, true);
+    return () => {
+      window.removeEventListener("resize", position);
+      window.removeEventListener("scroll", closeOnScroll, true);
+    };
+  }, [open]);
 
   return (
     <div className="flex items-center justify-between gap-2">
-      <span style={{ color: "var(--ln-theme-text)" }} className="text-xs shrink-0">
+      <span style={{ color: "var(--ln-settings-text)" }} className="text-xs shrink-0">
         {label}
       </span>
       <div className="shrink-0 w-[108px]">
         <button
           ref={btnRef}
           type="button"
+          aria-label={label}
+          aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
           className="w-full flex items-center justify-between gap-1 px-2 py-1 rounded-md text-xs leading-tight"
           style={{
             background: "var(--ln-theme-surface)",
-            color: "var(--ln-theme-text)",
+            color: "var(--ln-settings-text)",
             border: `1px solid var(--ln-theme-border)`,
           }}
         >
@@ -144,8 +166,7 @@ function CustomSelect<T extends string>({
           createPortal(
             <div
               ref={listRef}
-              style={getPopStyle()}
-              className="rounded-md overflow-hidden shadow-xl"
+              className="ln-settings-colors fixed z-[60] overflow-y-auto overscroll-contain rounded-md shadow-xl"
             >
               <div
                 style={{
@@ -165,7 +186,7 @@ function CustomSelect<T extends string>({
                     }}
                     className="w-full text-left px-2 py-1 text-xs leading-tight transition-colors"
                     style={{
-                      color: "var(--ln-theme-text)",
+                      color: "var(--ln-settings-text)",
                       background:
                         opt.value === value
                           ? "var(--ln-theme-surface-active)"
@@ -231,7 +252,7 @@ function NumberInput({
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
-        <span style={{ color: "var(--ln-theme-text)" }} className="text-sm">{label}</span>
+        <span style={{ color: "var(--ln-settings-text)" }} className="text-sm">{label}</span>
         <div className="flex items-center gap-1.5">
           <input
             type="number"
@@ -244,13 +265,13 @@ function NumberInput({
               if (e.key === "Enter") (e.target as HTMLInputElement).blur();
             }}
             className="w-20 rounded-md border border-[var(--ln-theme-border)] bg-[var(--ln-theme-surface)] px-2 py-1 text-center text-sm outline-none focus-visible:outline-2 focus-visible:outline-sky-400"
-            style={{ color: "var(--ln-theme-text)" }}
+            style={{ color: "var(--ln-settings-text)" }}
           />
-          {unit ? <span className="text-xs text-[var(--ln-theme-text-muted)]">{unit}</span> : null}
+          {unit ? <span className="text-xs text-[var(--ln-settings-text-muted)]">{unit}</span> : null}
         </div>
       </div>
       {hint ? (
-        <span className="text-xs text-[var(--ln-theme-text-muted)]">{hint}</span>
+        <span className="text-xs text-[var(--ln-settings-text-muted)]">{hint}</span>
       ) : null}
     </div>
   );
@@ -272,13 +293,13 @@ function SettingsTabs({
   syncLabel: string;
 }) {
   const btn = (active: boolean) =>
-    `flex flex-1 items-center justify-center rounded px-2 text-[10px] leading-none transition-colors ${
+    `flex min-w-0 items-center justify-center rounded px-1 text-[10px] leading-none transition-colors ${
       active ? "font-medium" : "hover:opacity-90"
     }`;
 
   return (
     <div
-      className="mb-3 flex h-7 gap-0.5 rounded-md p-0.5"
+      className="mb-2 grid h-7 shrink-0 grid-cols-3 gap-0.5 rounded-md p-0.5"
       style={{ background: "var(--ln-theme-surface)" }}
       role="tablist"
     >
@@ -288,7 +309,7 @@ function SettingsTabs({
         aria-selected={tab === "general"}
         className={btn(tab === "general")}
         style={{
-          color: tab === "general" ? "var(--ln-theme-text)" : "var(--ln-theme-text-secondary)",
+          color: tab === "general" ? "var(--ln-settings-text)" : "var(--ln-settings-text-secondary)",
           background: tab === "general" ? "var(--ln-theme-surface-active)" : "transparent",
         }}
         onClick={() => onTabChange("general")}
@@ -301,7 +322,7 @@ function SettingsTabs({
         aria-selected={tab === "shortcuts"}
         className={btn(tab === "shortcuts")}
         style={{
-          color: tab === "shortcuts" ? "var(--ln-theme-text)" : "var(--ln-theme-text-secondary)",
+          color: tab === "shortcuts" ? "var(--ln-settings-text)" : "var(--ln-settings-text-secondary)",
           background: tab === "shortcuts" ? "var(--ln-theme-surface-active)" : "transparent",
         }}
         onClick={() => onTabChange("shortcuts")}
@@ -314,7 +335,7 @@ function SettingsTabs({
         aria-selected={tab === "sync"}
         className={btn(tab === "sync")}
         style={{
-          color: tab === "sync" ? "var(--ln-theme-text)" : "var(--ln-theme-text-secondary)",
+          color: tab === "sync" ? "var(--ln-settings-text)" : "var(--ln-settings-text-secondary)",
           background: tab === "sync" ? "var(--ln-theme-surface-active)" : "transparent",
         }}
         onClick={() => onTabChange("sync")}
@@ -417,7 +438,7 @@ function EditableShortcutRow({
     <div className="flex items-center justify-between gap-2">
       <span
         className="text-sm whitespace-nowrap overflow-hidden text-ellipsis"
-        style={{ color: "var(--ln-theme-text)" }}
+        style={{ color: "var(--ln-settings-text)" }}
         title={label}
       >
         {label}
@@ -428,7 +449,7 @@ function EditableShortcutRow({
             type="button"
             onClick={() => setShortcut(shortcutKey, "")}
             className="shrink-0 flex h-5 w-5 items-center justify-center rounded text-xs transition hover:bg-white/10"
-            style={{ color: "var(--ln-theme-text-muted)" }}
+            style={{ color: "var(--ln-settings-text-muted)" }}
             title={clearLabel}
           >
             ×
@@ -442,10 +463,10 @@ function EditableShortcutRow({
             color: error
               ? "#f87171"
               : capturing
-                ? "var(--ln-theme-text-muted)"
+                ? "var(--ln-settings-text-muted)"
                 : value
-                  ? "var(--ln-theme-text-secondary)"
-                  : "var(--ln-theme-text-muted)",
+                  ? "var(--ln-settings-text-secondary)"
+                  : "var(--ln-settings-text-muted)",
             background: "var(--ln-theme-surface)",
             border: `1px solid ${error ? "#f87171" : capturing ? "#0ea5e9" : "var(--ln-theme-border)"}`,
           }}
@@ -614,7 +635,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
   };
   const labelStyle: React.CSSProperties = {
     fontSize: 13,
-    color: "var(--ln-theme-text-secondary)",
+    color: "var(--ln-settings-text-secondary)",
     whiteSpace: "nowrap",
     flexShrink: 0,
   };
@@ -624,7 +645,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
     padding: "6px 8px",
     borderRadius: 6,
     fontSize: 13,
-    color: "var(--ln-theme-text)",
+    color: "var(--ln-settings-text)",
     background: "var(--ln-theme-surface)",
     border: "1px solid var(--ln-theme-border)",
   };
@@ -655,7 +676,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
           <span style={labelStyle}>{mk("syncFreq")}</span>
           <span
             className="text-xs"
-            style={{ color: "var(--ln-theme-text-secondary)", textAlign: "right" }}
+            style={{ color: "var(--ln-settings-text-secondary)", textAlign: "right" }}
           >
             {mk("syncFreqHint")}
           </span>
@@ -698,7 +719,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
             value={remotePath}
             onChange={(e) => setRemotePath(e.target.value)}
           />
-          <span className="text-[10px] [overflow-wrap:anywhere]" style={{ color: "var(--ln-theme-text-muted)" }}>
+          <span className="text-[10px] [overflow-wrap:anywhere]" style={{ color: "var(--ln-settings-text-muted)" }}>
             {t(locale, "syncRemotePathHint", { path: (remotePath.trim() || "/LiteNote/litenote.json").replace(/\.json$/, "") + ".sync/" })}
           </span>
         </div>
@@ -709,7 +730,7 @@ function SyncSettings({ locale }: { locale: Locale }) {
             onClick={onTest}
             disabled={busy !== "" || !url || !user}
             className="flex-1 rounded-md py-1.5 text-xs font-medium transition disabled:opacity-40"
-            style={{ background: "var(--ln-theme-surface)", color: "var(--ln-theme-text)" }}
+            style={{ background: "var(--ln-theme-surface)", color: "var(--ln-settings-text)" }}
           >
             {mk("syncTest")}
           </button>
@@ -738,18 +759,134 @@ function SyncSettings({ locale }: { locale: Locale }) {
           onClick={() => void onRestore(true)}
           disabled={busy !== "" || !enabled}
           className="w-full rounded-md py-1 text-xs underline disabled:opacity-40"
-          style={{ color: "var(--ln-theme-text-secondary)" }}
+          style={{ color: "var(--ln-settings-text-secondary)" }}
         >
           {mk("syncRestoreLegacy")}
         </button>
       </div>
 
-      <div className="pt-1 text-xs space-y-1" style={{ color: "var(--ln-theme-text-muted)" }}>
+      <div className="pt-1 text-xs space-y-1" style={{ color: "var(--ln-settings-text-muted)" }}>
         <div>{mk("syncLast")}{formatSyncTime(lastSync, mk("syncNever"))}</div>
         {!status && lastError && <div role="status">{mk("syncStatusError").replace("{msg}", lastError)}</div>}
-        {status && <div style={{ color: "var(--ln-theme-text)" }}>{status}</div>}
+        {status && <div style={{ color: "var(--ln-settings-text)" }}>{status}</div>}
       </div>
     </div>
+  );
+}
+
+const PRIORITY_COLOR_PRESETS = [
+  "#94a3b8", "#38bdf8", "#2dd4bf", "#4ade80", "#facc15", "#fb923c", "#f87171", "#c084fc",
+  "#475569", "#0369a1", "#0f766e", "#15803d", "#a16207", "#c2410c", "#b91c1c", "#7e22ce",
+];
+
+function PriorityColorInput({ id, label, color, theme }: {
+  id: TodoColorId;
+  label: string;
+  color?: string;
+  theme: ThemeId;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const saveAppearance = useSettingsStore((s) => s.setTodoPriorityAppearance);
+
+  useEffect(() => {
+    const input = ref.current;
+    if (!input) return;
+
+    const savedColor = color ?? getComputedStyle(input).getPropertyValue(todoColorToken(id)).trim();
+    input.value = savedColor;
+    // The native change event commits the picker selection after its live input events.
+    const commit = () => {
+      const selected = input.value;
+      input.value = savedColor;
+      if (selected !== savedColor) saveAppearance({ colors: { [id]: selected } });
+    };
+    input.addEventListener("change", commit);
+    return () => input.removeEventListener("change", commit);
+  }, [id, color, theme, saveAppearance]);
+
+  return (
+    <label className="flex items-center justify-between gap-1 text-xs text-[var(--ln-settings-text)]">
+      {label}
+      <input
+        ref={ref}
+        type="color"
+        className="h-7 w-10 shrink-0 cursor-pointer rounded border border-[var(--ln-theme-border)] bg-[var(--ln-theme-surface)] p-0.5"
+      />
+    </label>
+  );
+}
+
+function PriorityAppearanceSettings({ locale, theme }: { locale: Locale; theme: ThemeId }) {
+  const ringWidth = useSettingsStore((s) => s.todoPriorityRingWidth);
+  const colors = useSettingsStore((s) => s.todoPriorityColors);
+  const saveAppearance = useSettingsStore((s) => s.setTodoPriorityAppearance);
+  const defaultWidth = DEFAULT_SETTINGS.todoPriorityRingWidth;
+  const [selectedPriority, setSelectedPriority] = useState<TodoColorId>("attention");
+  const selectedColor = colors[selectedPriority];
+
+  return (
+    <section className="mb-4 space-y-1.5 border-b border-[var(--ln-theme-border-light)] pb-3 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm text-[var(--ln-settings-text)]">{t(locale, "priorityAppearance")}</h3>
+        <button
+          type="button"
+          className="rounded border border-[var(--ln-theme-border)] bg-[var(--ln-theme-surface)] px-2 py-1 text-xs text-[var(--ln-settings-text)] hover:bg-[var(--ln-theme-surface-hover)] disabled:opacity-50"
+          disabled={ringWidth === defaultWidth && Object.keys(colors).length === 0}
+          onClick={() => saveAppearance({
+            ringWidth: defaultWidth,
+            colors: Object.fromEntries(TODO_COLOR_IMPORTANCE_ORDER.map((id) => [id, null])),
+          })}
+        >
+          {t(locale, "resetPriorityAppearance")}
+        </button>
+      </div>
+      <div className="grid grid-cols-4 gap-1" role="group" aria-label={t(locale, "menuColor")}>
+        {TODO_COLOR_IMPORTANCE_ORDER.map((id) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={id === selectedPriority}
+            onClick={() => setSelectedPriority(id)}
+            className="flex min-w-0 flex-col items-center gap-0.5 rounded border border-[var(--ln-theme-border)] px-0.5 py-1 text-xs wrap-anywhere text-[var(--ln-settings-text)] hover:bg-[var(--ln-theme-surface-hover)] aria-pressed:bg-[var(--ln-theme-surface-active)]"
+          >
+            <TodoCompletionMark colorId={id} />
+            {t(locale, TODO_COLOR_LABEL[id])}
+          </button>
+        ))}
+      </div>
+      <p className="text-xs text-[var(--ln-settings-text-secondary)]">{t(locale, "priorityPresetColors")}</p>
+      <div className="grid grid-cols-8 gap-1" role="group" aria-label={t(locale, "priorityPresetColors")}>
+        {PRIORITY_COLOR_PRESETS.map((preset) => {
+          const selected = selectedColor === preset;
+          return (
+            <button
+              key={preset}
+              type="button"
+              aria-label={preset}
+              title={preset}
+              aria-pressed={selected}
+              className="h-6 rounded border border-[var(--ln-theme-border)] text-xs font-semibold hover:outline-1 hover:outline-[var(--ln-theme-text)]"
+              style={{ backgroundColor: preset, color: completedCheckColor(preset) }}
+              onClick={() => saveAppearance({ colors: { [selectedPriority]: preset } })}
+            >
+              {selected ? "✓" : null}
+            </button>
+          );
+        })}
+      </div>
+      <PriorityColorInput
+        id={selectedPriority}
+        label={t(locale, "priorityCustomColor")}
+        color={selectedColor}
+        theme={theme}
+      />
+      <CustomSelect
+        label={t(locale, "priorityRingWidth")}
+        value={String(ringWidth)}
+        onChange={(width) => saveAppearance({ ringWidth: Number(width) as TodoPriorityRingWidth })}
+        options={[1, 2, 3].map((width) => ({ value: String(width), label: `${width} px` }))}
+      />
+    </section>
   );
 }
 
@@ -820,25 +957,29 @@ export function SettingsModal({
   return createPortal(
     <div
       ref={overlayRef}
-      className="fixed inset-0 z-50 flex items-center justify-center"
+      data-tauri-no-drag
+      className="fixed inset-0 z-50 flex items-center justify-center p-2"
       style={{ background: "var(--ln-theme-overlay)" }}
       onClick={(e) => { if (e.target === overlayRef.current) onClose(); }}
     >
       <div
-        className="flex w-[320px] max-h-[90vh] flex-col rounded-lg px-5 py-5 shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+        className="ln-settings-colors flex h-[36rem] max-h-full w-80 max-w-full flex-col overflow-hidden rounded-lg px-4 py-3 shadow-2xl"
         style={{ background: "var(--ln-theme-bg)", backdropFilter: "var(--ln-theme-backdrop)" }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 标题栏 */}
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-base font-semibold" style={{ color: "var(--ln-theme-text)" }}>
+        <div className="mb-2 flex shrink-0 items-center justify-between">
+          <h2 id="settings-title" className="text-base font-semibold" style={{ color: "var(--ln-settings-text)" }}>
             {mk("settings")}
           </h2>
           <button
             type="button"
             onClick={onClose}
             className="flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-white/10"
-            style={{ color: "var(--ln-theme-text-secondary)" }}
+            style={{ color: "var(--ln-settings-text-secondary)" }}
           >
             <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
               <path d="M18 6L6 18M6 6l12 12" />
@@ -854,15 +995,17 @@ export function SettingsModal({
           syncLabel={mk("syncTab")}
         />
 
-        <div className="min-h-[300px] overflow-y-auto">
+        <div key={tab} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {tab === "sync" ? (
           <SyncSettings locale={locale} />
         ) : tab === "general" ? (
           <>
+        <PriorityAppearanceSettings locale={locale} theme={theme} />
+
         {/* 外观 */}
         <section className="mb-5">
           <div className="flex items-center gap-3">
-            <span style={{ color: "var(--ln-theme-text)", whiteSpace: "nowrap" }} className="text-sm shrink-0">
+            <span style={{ color: "var(--ln-settings-text)", whiteSpace: "nowrap" }} className="text-sm shrink-0">
               {mk("opacityLabel")}
             </span>
             <input
@@ -877,7 +1020,7 @@ export function SettingsModal({
                 appearance: "none" as React.CSSProperties["appearance"],
               }}
             />
-            <span className="text-xs w-8 text-right shrink-0" style={{ color: "var(--ln-theme-text-secondary)" }}>
+            <span className="text-xs w-8 text-right shrink-0" style={{ color: "var(--ln-settings-text-secondary)" }}>
               {Math.round(panelOpacity * 100)}%
             </span>
           </div>
@@ -917,7 +1060,7 @@ export function SettingsModal({
         {/* 自定义背景图片 */}
         <section className="mb-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-sm" style={{ color: "var(--ln-theme-text)" }}>
+            <span className="text-sm" style={{ color: "var(--ln-settings-text)" }}>
               {mk("backgroundImage")}
             </span>
             <div className="flex items-center gap-1.5">
@@ -936,7 +1079,7 @@ export function SettingsModal({
                 type="button"
                 onClick={() => void handleChooseBg()}
                 className="rounded-md px-2 py-1 text-xs transition hover:opacity-80"
-                style={{ color: "var(--ln-theme-text)", background: "var(--ln-theme-surface)", border: `1px solid var(--ln-theme-border)` }}
+                style={{ color: "var(--ln-settings-text)", background: "var(--ln-theme-surface)", border: `1px solid var(--ln-theme-border)` }}
               >
                 {mk("backgroundImageSelect")}
               </button>
@@ -976,7 +1119,7 @@ export function SettingsModal({
               onChange={onSetAutoSortByPriority}
               label={mk("autoSortByPriority")}
             />
-            <p className="mt-1 text-xs" style={{ color: "var(--ln-theme-text-secondary)" }}>
+            <p className="mt-1 text-xs" style={{ color: "var(--ln-settings-text-secondary)" }}>
               {mk("autoSortByPriorityHint")}
             </p>
           </div>
@@ -1070,7 +1213,7 @@ export function SettingsModal({
               conflictText={mk("shortcutConflict")}
               clearLabel={mk("shortcutClear")}
             />
-            <p className="text-xs pt-1" style={{ color: "var(--ln-theme-text-muted)" }}>
+            <p className="text-xs pt-1" style={{ color: "var(--ln-settings-text-muted)" }}>
               {mk(isWindows() ? "shortcutHintWindows" : "shortcutHint")}
             </p>
           </section>

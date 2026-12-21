@@ -8,6 +8,7 @@ import {
   type ThemeId,
 } from "@/lib/db";
 import { isWindowShortcut, type ShortcutKey } from "@/lib/shortcuts";
+import type { TodoPriorityAppearancePatch, TodoPriorityColors, TodoPriorityRingWidth } from "@/lib/todoImportanceColors";
 
 // ──────────────── 类型定义 ────────────────
 
@@ -20,6 +21,8 @@ export interface SettingsState {
   alwaysOnTop: boolean;
   autoStart: boolean;
   theme: ThemeId;
+  todoPriorityRingWidth: TodoPriorityRingWidth;
+  todoPriorityColors: TodoPriorityColors;
   reminderMode: "popup" | "system";
   remindAdvanceMin: number;
   focusMode: boolean;
@@ -47,6 +50,7 @@ export interface SettingsActions {
   setAlwaysOnTop: (v: boolean) => void;
   setAutoStart: (v: boolean) => void;
   setTheme: (t: ThemeId) => void;
+  setTodoPriorityAppearance: (patch: TodoPriorityAppearancePatch) => void;
   setReminderMode: (m: "popup" | "system") => void;
   setRemindAdvanceMin: (v: number) => void;
   setFocusMode: (v: boolean) => void;
@@ -82,6 +86,7 @@ function dbWrite(
 
 // 串行保存，保证快速拨动开关时最后一次选择最终写入数据库。
 let prioritySortWrite = Promise.resolve();
+let priorityAppearanceWrite: Promise<unknown> = Promise.resolve();
 
 export const useSettingsStore = create<SettingsState & SettingsActions>()(
   (set) => ({
@@ -220,6 +225,15 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         (msg) => set({ lastError: msg }),
         emitSettingsChanged,
       );
+    },
+
+    setTodoPriorityAppearance: (patch) => {
+      const write = priorityAppearanceWrite.then(() => invoke("set_todo_priority_appearance", { patch }));
+      priorityAppearanceWrite = write.catch(() => {});
+      dbWrite(write, "set_todo_priority_appearance", (msg) => {
+        set({ lastError: msg });
+        void useSettingsStore.getState().reloadFromDb();
+      });
     },
 
     setReminderMode: (m) => {

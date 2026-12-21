@@ -2,16 +2,10 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import type { Locale } from "@/i18n";
 import type { MessageKey } from "@/i18n/messages";
 import { t } from "@/i18n";
-import { TODO_COLOR_IMPORTANCE_ORDER, TODO_COLOR_CSS_VAR } from "@/lib/todoImportanceColors";
+import { TODO_COLOR_IMPORTANCE_ORDER, TODO_COLOR_LABEL, todoDefaultColor } from "@/lib/todoImportanceColors";
 import { todayEnd, tomorrowEnd, weekendEnd, formatDueDate } from "@/lib/dueDate";
+import { useSettingsStore } from "@/stores/settingsStore";
 import type { TodoColorId, RecurrenceType } from "@/types/todo";
-
-const COLOR_TITLE_KEY: Record<TodoColorId, MessageKey> = {
-  none: "colorPriorityNone",
-  attention: "colorPriorityAttention",
-  important: "colorPriorityImportant",
-  urgent: "colorPriorityUrgent",
-};
 
 const RECURRENCE_LABELS: Array<{
   type: RecurrenceType;
@@ -66,6 +60,7 @@ export function TodoContextMenu({
   onOpenNote,
 }: TodoContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const colors = useSettingsStore((s) => s.todoPriorityColors);
 
   useLayoutEffect(() => {
     const menu = ref.current;
@@ -146,9 +141,9 @@ export function TodoContextMenu({
               key={c}
               type="button"
               className="h-7 w-7 rounded-full border border-neutral-300/90 shadow-sm ring-offset-1 ring-offset-white transition hover:ring-2 hover:ring-neutral-400/60 focus-visible:outline focus-visible:ring-2 focus-visible:ring-sky-400"
-              style={{ background: TODO_COLOR_CSS_VAR[c] }}
-              title={mk(COLOR_TITLE_KEY[c])}
-              aria-label={mk(COLOR_TITLE_KEY[c])}
+              style={{ background: colors[c] ?? todoDefaultColor(c) }}
+              title={mk(TODO_COLOR_LABEL[c])}
+              aria-label={mk(TODO_COLOR_LABEL[c])}
               onClick={() => {
                 onPickColor(c);
                 onClose();

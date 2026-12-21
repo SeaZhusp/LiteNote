@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     lists::{self, TodoList, DEFAULT_ID},
     now_ms,
+    todo_appearance::{self, ColorRecords, RingWidthRecord},
 };
 
 pub(super) const VERSION: u32 = 2;
@@ -63,6 +64,18 @@ pub(super) struct Snapshot {
     todos: Vec<Todo>,
     #[serde(default)]
     deletions: Vec<Deletion>,
+    #[serde(
+        default,
+        deserialize_with = "todo_appearance::deserialize_colors",
+        skip_serializing_if = "ColorRecords::is_empty"
+    )]
+    priority_colors: ColorRecords,
+    #[serde(
+        default,
+        deserialize_with = "todo_appearance::deserialize_ring_width",
+        skip_serializing_if = "Option::is_none"
+    )]
+    priority_ring_width: Option<RingWidthRecord>,
 }
 
 impl Snapshot {
@@ -82,7 +95,11 @@ impl Snapshot {
     }
 
     pub fn same_data(&self, other: &Self) -> bool {
-        self.lists == other.lists && self.todos == other.todos && self.deletions == other.deletions
+        self.lists == other.lists
+            && self.todos == other.todos
+            && self.deletions == other.deletions
+            && self.priority_colors == other.priority_colors
+            && self.priority_ring_width == other.priority_ring_width
     }
 
     fn validate_lists(&self) -> Result<(), String> {
@@ -179,6 +196,8 @@ fn read_snapshot(conn: &Connection) -> rusqlite::Result<Snapshot> {
         lists,
         todos,
         deletions,
+        priority_colors: todo_appearance::read_colors(conn)?,
+        priority_ring_width: todo_appearance::read_ring_width(conn)?,
     })
 }
 
@@ -235,6 +254,8 @@ fn apply_deletion(conn: &Connection, deletion: &Deletion) -> rusqlite::Result<us
 }
 
 fn apply(conn: &Connection, snapshot: &Snapshot) -> rusqlite::Result<(bool, bool)> {
+    todo_appearance::merge_colors(conn, &snapshot.priority_colors)?;
+    todo_appearance::merge_ring_width(conn, snapshot.priority_ring_width.as_ref())?;
     let mut lists_changed = false;
     for list in &snapshot.lists {
         lists_changed |= lists::upsert_list(conn, list)? != 0;

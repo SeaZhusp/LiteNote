@@ -327,6 +327,7 @@ fn download_from_webdav<R: Runtime>(app: &AppHandle<R>, config: Option<&ConfigOv
     widget_windows::schedule_list_refresh(app);
     widget_windows::schedule_visibility_refresh(app, visibility);
     lists::notify_todos(app, None);
+    notify_settings(app);
     Ok(())
 }
 
