@@ -2,6 +2,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import type { TodoItem } from "@/types/todo";
 import type { Locale } from "@/i18n";
+import { effectiveCompletedTime } from "@/lib/todoSort";
 
 /**
  * 格式化时间戳为 YYYY-MM-DD HH:mm
@@ -34,7 +35,7 @@ export function generateExportContent(
   // 已完成（按完成时间倒序）
   const completed = todos
     .filter((t) => t.completed)
-    .sort((a, b) => b.completedTime - a.completedTime);
+    .sort((a, b) => effectiveCompletedTime(b) - effectiveCompletedTime(a));
 
   const contentLabel = isZh ? "内容" : "Content";
   const dueDateLabel = isZh ? "截止时间" : "Due date";
@@ -63,7 +64,7 @@ export function generateExportContent(
     lines.push("");
     for (const todo of completed) {
       lines.push(`${contentLabel}：${todo.text || (isZh ? "（空）" : "(empty)")}`);
-      lines.push(`${completedTimeLabel}：${formatTime(todo.completedTime)}`);
+      lines.push(`${completedTimeLabel}：${formatTime(effectiveCompletedTime(todo))}`);
       lines.push("");
     }
   }
