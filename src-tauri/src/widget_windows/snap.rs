@@ -1,5 +1,6 @@
 //! Interactive moves align positions on release. During resize, adjust only the
 //! dragged edges of Windows' proposed rectangle, never the reference window.
+mod guides;
 use std::{cell::RefCell, collections::BTreeMap};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -51,6 +52,7 @@ unsafe extern "system" fn callback(
                     return LRESULT(1);
                 }
             }
+            guides::clear();
             return result;
         }
         WM_ENTERSIZEMOVE | WM_MOVING => WIDGETS.with_borrow_mut(|all| {
@@ -58,7 +60,15 @@ unsafe extern "system" fn callback(
                 item.moved = msg == WM_MOVING;
             }
         }),
+        WM_CANCELMODE | WM_NCDESTROY => {
+            guides::clear();
+            if msg == WM_NCDESTROY {
+                WIDGETS.with_borrow_mut(|all| all.remove(&key));
+                let _ = RemoveWindowSubclass(hwnd, Some(callback), ID);
+            }
+        }
         WM_EXITSIZEMOVE => {
+            guides::clear();
             let moved = WIDGETS.with_borrow_mut(|all| {
                 all.get_mut(&key)
                     .is_some_and(|item| std::mem::take(&mut item.moved))
@@ -79,10 +89,6 @@ unsafe extern "system" fn callback(
                     }
                 }
             }
-        }
-        WM_NCDESTROY => {
-            WIDGETS.with_borrow_mut(|all| all.remove(&key));
-            let _ = RemoveWindowSubclass(hwnd, Some(callback), ID);
         }
         _ => {}
     }
@@ -129,12 +135,23 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<RECT> {
     let dpi = GetDpiForWindow(hwnd).max(1) as i32;
     match edge {
         Some(_) if compact => None,
-        Some(edge) => resized(current, edge, &others, info.rcWork, dpi),
+        Some(edge) => {
+            let hit = resized(current, edge, &others, info.rcWork, dpi)?;
+            guides::show(hwnd, hit, dpi);
+            Some(hit.bounds)
+        }
         None => placement(current, &others, info.rcWork, 16 * dpi / 96),
     }
 }
 
-fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) -> Option<RECT> {
+#[derive(Clone, Copy)]
+struct Match {
+    bounds: RECT,
+    width_ref: Option<RECT>,
+    height_ref: Option<RECT>,
+}
+
+fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) -> Option<Match> {
     let left = matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT);
     let top = matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT);
     let width = left || matches!(edge, WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT);
@@ -142,6 +159,8 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
     let tolerance = 12 * dpi / 96;
     let nearby = 128 * dpi / 96;
     let mut out = src;
+    let mut width_ref = None;
+    let mut height_ref = None;
     let mut best_w = None;
     let mut best_h = None;
     for &(a, compact) in others {
@@ -168,6 +187,7 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
                 out.left = x;
                 out.right = right;
                 best_w = Some(score_w);
+                width_ref = Some(a);
             }
         }
         if height && dh.abs() <= tolerance && best_h.is_none_or(|old| score_h < old) {
@@ -180,10 +200,15 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
                 out.top = y;
                 out.bottom = bottom;
                 best_h = Some(score_h);
+                height_ref = Some(a);
             }
         }
     }
-    (out != src).then_some(out)
+    (width_ref.is_some() || height_ref.is_some()).then_some(Match {
+        bounds: out,
+        width_ref,
+        height_ref,
+    })
 }
 
 fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Option<RECT> {
@@ -259,6 +284,23 @@ fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn resized(
+        src: RECT,
+        edge: u32,
+        others: &[(RECT, bool)],
+        area: RECT,
+        dpi: i32,
+    ) -> Option<RECT> {
+        super::resized(src, edge, others, area, dpi).map(|hit| hit.bounds)
+    }
+    #[test]
+    fn exact_size_keeps_guide_on_dragged_axis_only() {
+        let a = rect(-900, 400, 300, 350);
+        let b = rect(-550, 400, 300, 350);
+        let hit = super::resized(b, WMSZ_RIGHT, &[(a, false)], AREA, 96).unwrap();
+        assert_eq!(hit.width_ref, Some(a));
+        assert_eq!(hit.height_ref, None);
+    }
     fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
             left: x,
@@ -305,7 +347,7 @@ mod tests {
             None
         );
         assert_eq!(
-            placement(src, &[(target, false)], rect(-1600, 0, 1250, 1200), 16),
+            placement(src, &[(target, false)], rect(-1600, 0, 1230, 1200), 16),
             None
         );
     }

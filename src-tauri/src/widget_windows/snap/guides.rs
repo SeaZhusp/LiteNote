@@ -1,0 +1,90 @@
+//! Mouse-transparent native guides stay responsive inside the modal resize loop.
+use super::Match;
+use std::cell::Cell;
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::{HINSTANCE, HWND, RECT},
+        Graphics::Gdi::{GetSysColorBrush, COLOR_HIGHLIGHT},
+        UI::WindowsAndMessaging::*,
+    },
+};
+
+thread_local! {
+    static LINES: Cell<[Option<HWND>;4]> = const { Cell::new([None;4]) };
+}
+
+pub(super) fn clear() {
+    let lines = LINES.replace([None; 4]);
+    for line in lines.into_iter().flatten() {
+        unsafe {
+            let _ = DestroyWindow(line);
+        }
+    }
+}
+
+unsafe fn create(owner: HWND) -> Option<HWND> {
+    let instance = HINSTANCE(GetWindowLongPtrW(owner, GWLP_HINSTANCE) as *mut _);
+    let class = w!("LiteNoteSizeGuide");
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        RegisterClassW(&WNDCLASSW {
+            lpszClassName: class,
+            hInstance: instance,
+            lpfnWndProc: Some(DefWindowProcW),
+            hbrBackground: GetSysColorBrush(COLOR_HIGHLIGHT),
+            ..Default::default()
+        });
+    });
+    let line = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        class,
+        w!(""),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        Some(owner),
+        None,
+        Some(instance),
+        None,
+    )
+    .ok()?;
+    let _ = SetLayeredWindowAttributes(line, Default::default(), 235, LWA_ALPHA);
+    Some(line)
+}
+
+pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
+    let mut lines = LINES.get();
+    let thickness = (2 * dpi / 96).max(2);
+    let horizontal = |r: RECT| (r.left, r.bottom - thickness, r.right - r.left, thickness);
+    let vertical = |r: RECT| (r.right - thickness, r.top, thickness, r.bottom - r.top);
+    let segments = [
+        hit.width_ref.map(|_| horizontal(hit.bounds)),
+        hit.width_ref.map(horizontal),
+        hit.height_ref.map(|_| vertical(hit.bounds)),
+        hit.height_ref.map(vertical),
+    ];
+    for (slot, segment) in lines.iter_mut().zip(segments) {
+        if let Some((x, y, w, h)) = segment {
+            if slot.is_none() {
+                *slot = create(owner);
+            }
+            if let Some(line) = *slot {
+                let _ = SetWindowPos(
+                    line,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        } else if let Some(line) = slot.take() {
+            let _ = DestroyWindow(line);
+        }
+    }
+    LINES.set(lines);
+}
