@@ -42,6 +42,7 @@ export const DEFAULT_SETTINGS = {
   autoStart: true,
   theme: "glass" as ThemeId,
   todoPriorityRingWidth: 1 as TodoPriorityRingWidth,
+  progressAppearance: { color: "#0ea5e9", followPriority: false, opacity: 16 },
   todoPriorityColors: {} as TodoPriorityColors,
   reminderMode: "popup" as "popup" | "system",
   /** 提醒提前量（分钟），默认 15 分钟 */
@@ -75,6 +76,7 @@ export interface AppSettings {
   readonly autoStart: boolean;
   readonly theme: ThemeId;
   readonly todoPriorityRingWidth: TodoPriorityRingWidth;
+  readonly progressAppearance: typeof DEFAULT_SETTINGS.progressAppearance;
   readonly todoPriorityColors: TodoPriorityColors;
   readonly reminderMode: "popup" | "system";
   readonly remindAdvanceMin: number;
@@ -256,6 +258,14 @@ export async function loadSettings(): Promise<AppSettings> {
     } catch {
       result[key] = row.value;
     }
+  }
+  const appearance = result.progressAppearance;
+  if (!appearance || typeof appearance !== "object"
+    || !("color" in appearance && typeof appearance.color === "string" && /^#[0-9a-f]{6}$/i.test(appearance.color))
+    || !("followPriority" in appearance && typeof appearance.followPriority === "boolean")
+    || !("opacity" in appearance && typeof appearance.opacity === "number" && Number.isInteger(appearance.opacity)
+      && appearance.opacity >= 0 && appearance.opacity <= 100)) {
+    result.progressAppearance = DEFAULT_SETTINGS.progressAppearance;
   }
   const storedWidth = result.todoPriorityRingWidth;
   const width = storedWidth && typeof storedWidth === "object" && "width" in storedWidth

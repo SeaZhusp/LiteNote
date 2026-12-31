@@ -23,6 +23,7 @@ export interface SettingsState {
   autoStart: boolean;
   theme: ThemeId;
   todoPriorityRingWidth: TodoPriorityRingWidth;
+  progressAppearance: typeof DEFAULT_SETTINGS.progressAppearance;
   todoPriorityColors: TodoPriorityColors;
   reminderMode: "popup" | "system";
   remindAdvanceMin: number;
@@ -52,6 +53,7 @@ export interface SettingsActions {
   setAlwaysOnTop: (v: boolean) => void;
   setAutoStart: (v: boolean) => void;
   setTheme: (t: ThemeId) => void;
+  setProgressAppearance: (value: SettingsState["progressAppearance"]) => void;
   setTodoPriorityAppearance: (patch: TodoPriorityAppearancePatch) => void;
   setReminderMode: (m: "popup" | "system") => void;
   setRemindAdvanceMin: (v: number) => void;
@@ -87,6 +89,7 @@ function dbWrite(
 // ──────────────── Store ────────────────
 
 // 串行保存，保证快速拨动开关时最后一次选择最终写入数据库。
+let progressWrite = Promise.resolve();
 let prioritySortWrite = Promise.resolve();
 let priorityAppearanceWrite: Promise<unknown> = Promise.resolve();
 
@@ -240,6 +243,17 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         (msg) => set({ lastError: msg }),
         emitSettingsChanged,
       );
+    },
+
+    setProgressAppearance: (value) => {
+      set({ progressAppearance: value });
+      const write = progressWrite.then(() => saveSetting("progressAppearance", value));
+      progressWrite = write.catch(() => {});
+      dbWrite(write, "saveSetting(progressAppearance)", (msg) => {
+        set({ lastError: msg });
+      }, () => {
+        if (useSettingsStore.getState().progressAppearance === value) emitSettingsChanged();
+      });
     },
 
     setTodoPriorityAppearance: (patch) => {

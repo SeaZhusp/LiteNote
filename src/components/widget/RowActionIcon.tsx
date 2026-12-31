@@ -10,7 +10,7 @@ interface RowActionIconProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 /**
- * 待办行 hover 时才显形（变为 opacity-100）的操作图标按钮。
+ * 待办行 hover 时才显形的操作图标按钮。
  * 统一了所有行内 hover 图标的视觉与交互，避免各自内联导致样式不一致。
  * - neutral：中性高亮（白底微透），用于备注/进度等普通操作
  * - danger ：红色强调，用于删除等破坏性操作
@@ -30,9 +30,8 @@ export function RowActionIcon({
       type="button"
       data-tauri-no-drag
       className={
-        "shrink-0 rounded-md p-1 opacity-0 transition-all " +
-        "focus:opacity-100 focus:outline-none " +
-        "group-hover:opacity-100 " +
+        "shrink-0 rounded-md p-1 transition-colors " +
+        "focus:outline-none " +
         variantCls +
         " " +
         className

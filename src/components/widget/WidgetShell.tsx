@@ -109,6 +109,7 @@ export function WidgetShell() {
     useTodoWindowDrag(onReceiveTodo);
 
   // 直接获取 setTodoDueDate（拖拽到日历日期时需用）
+  const setTodoProgress = useTodoStore((s) => s.setTodoProgress);
   const setTodoDueDate = useTodoStore((s) => s.setTodoDueDate);
 
   const lastError = lastSettingsError || lastTodoError;
@@ -602,6 +603,8 @@ export function WidgetShell() {
           locale={locale}
           x={menu.x}
           y={menu.y}
+          progress={menuTodo.progress}
+          onProgressChange={(value) => setTodoProgress(menuTodo.id, value)}
           completed={menuTodo.completed}
           pinned={menuTodo.pinned}
           dueDate={menuTodo.dueDate}
