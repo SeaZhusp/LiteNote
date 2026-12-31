@@ -13,7 +13,7 @@ import { TODO_COLOR_IMPORTANCE_ORDER, TODO_COLOR_LABEL, completedCheckColor, tod
 import { useSettingsStore } from "@/stores/settingsStore";
 import type { TodoColorId } from "@/types/todo";
 import { webdavGetConfig, webdavSetConfig, webdavTest, webdavSyncNow, webdavRestore, webdavStatus } from "@/lib/webdav";
-import { TodoCompletionMark } from "./TodoRow";
+import { TodoCompletionMark, useProgressBackground } from "./TodoRow";
 
 interface SettingsModalProps {
   open: boolean;
@@ -819,6 +819,48 @@ function PriorityColorInput({ id, label, color, theme }: {
   );
 }
 
+function ProgressAppearanceSettings({ locale }: { locale: Locale }) {
+  const value = useSettingsStore((s) => s.progressAppearance);
+  const save = useSettingsStore((s) => s.setProgressAppearance);
+  const defaults = DEFAULT_SETTINGS.progressAppearance;
+  const background = useProgressBackground(60, "important");
+  return (
+    <section className="mb-4 space-y-2 border-b border-[var(--ln-theme-border-light)] pb-3 text-xs text-[var(--ln-settings-text)]">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm">{t(locale, "progressAppearance")}</h3>
+        <button
+          type="button"
+          className="rounded border border-[var(--ln-theme-border)] bg-[var(--ln-theme-surface)] px-2 py-1 hover:bg-[var(--ln-theme-surface-hover)] disabled:opacity-50"
+          disabled={!value.followPriority && value.color === defaults.color && value.opacity === defaults.opacity}
+          onClick={() => save(defaults)}
+        >
+          {t(locale, "resetPriorityAppearance")}
+        </button>
+      </div>
+      <Switch label={t(locale, "followPriority")} checked={value.followPriority}
+        onChange={(followPriority) => save({ ...value, followPriority })} />
+      {!value.followPriority && (
+        <label className="flex items-center justify-between">
+          {t(locale, "progressColor")}
+          <input type="color" value={value.color}
+            className="h-7 w-10 cursor-pointer rounded border border-[var(--ln-theme-border)] p-0.5"
+            onChange={(e) => save({ ...value, color: e.currentTarget.value })} />
+        </label>
+      )}
+      <label className="flex items-center gap-2">
+        {t(locale, "progressOpacity")}
+        <input type="range" min={0} max={100} value={value.opacity}
+          className="h-5 min-w-0 flex-1 cursor-pointer appearance-none bg-transparent"
+          onChange={(e) => save({ ...value, opacity: e.currentTarget.valueAsNumber })} />
+        <span className="w-9 text-right tabular-nums">{value.opacity}%</span>
+      </label>
+      <div className="rounded px-2 py-1.5" style={{ background }}>
+        {value.followPriority && <>{t(locale, TODO_COLOR_LABEL.important)} · </>}60%
+      </div>
+    </section>
+  );
+}
+
 function PriorityAppearanceSettings({ locale, theme }: { locale: Locale; theme: ThemeId }) {
   const ringWidth = useSettingsStore((s) => s.todoPriorityRingWidth);
   const colors = useSettingsStore((s) => s.todoPriorityColors);
@@ -1006,6 +1048,7 @@ export function SettingsModal({
         ) : tab === "general" ? (
           <>
         <PriorityAppearanceSettings locale={locale} theme={theme} />
+        <ProgressAppearanceSettings locale={locale} />
 
         {/* 外观 */}
         <section className="mb-5">

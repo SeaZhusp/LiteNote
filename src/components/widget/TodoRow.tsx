@@ -126,11 +126,14 @@ export function TodoCompletionMark({ colorId, completed = false }: { colorId: To
   );
 }
 
-function progressBackground(progress: number) {
+export function useProgressBackground(progress: number, colorId: TodoColorId) {
+  const { color, followPriority, opacity } = useSettingsStore((s) => s.progressAppearance);
+  const priority = useSettingsStore((s) => s.todoPriorityColors[colorId]);
+  const tint = followPriority ? priority ?? todoDefaultColor(colorId) : color;
   if (progress <= 0) return undefined;
   const end = Math.min(progress, 100) + "%";
-  return `linear-gradient(to right, rgb(14 165 233 / 16%) ${end}, transparent ${end}),
-          linear-gradient(to right, rgb(14 165 233 / 80%) ${end}, transparent ${end}) bottom / 100% 2px no-repeat`;
+  return `linear-gradient(to right, color-mix(in srgb, ${tint} ${opacity}%, transparent) ${end}, transparent ${end}),
+          linear-gradient(to right, color-mix(in srgb, ${tint} 80%, transparent) ${end}, transparent ${end}) bottom / 100% 2px no-repeat`;
 }
 
 function FocusTodoRow({
@@ -142,13 +145,14 @@ function FocusTodoRow({
   locale: Locale;
   onToggleCompleted: () => void;
 }) {
+  const background = useProgressBackground(todo.progress, todo.colorId);
   return (
     <div
       data-tauri-no-drag
       className="flex min-h-12 cursor-default items-center gap-1 px-2 sm:px-3"
       style={{
         borderBottom: "1px solid var(--ln-theme-border-light)",
-        background: progressBackground(todo.progress),
+        background,
       }}
     >
       {todo.isRecurring ? (
@@ -219,6 +223,7 @@ function ManagementTodoRow({
   openNoteForId,
   onOpenNote,
 }: Omit<TodoRowProps, "focusMode">) {
+  const background = useProgressBackground(todo.progress, todo.colorId);
   const accent = todoDefaultColor(todo.colorId);
   const trashColor = "var(--ln-theme-text-secondary)";
 
@@ -334,7 +339,7 @@ function ManagementTodoRow({
       style={{
         ...style,
         borderBottom: `1px solid var(--ln-theme-border-light)`,
-        background: progressBackground(todo.progress),
+        background,
         backgroundColor: selected ? "var(--ln-theme-surface-active)" : undefined,
       }}
     >
