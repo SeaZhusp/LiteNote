@@ -126,6 +126,13 @@ export function TodoCompletionMark({ colorId, completed = false }: { colorId: To
   );
 }
 
+function progressBackground(progress: number) {
+  if (progress <= 0) return undefined;
+  const end = Math.min(progress, 100) + "%";
+  return `linear-gradient(to right, rgb(14 165 233 / 16%) ${end}, transparent ${end}),
+          linear-gradient(to right, rgb(14 165 233 / 80%) ${end}, transparent ${end}) bottom / 100% 2px no-repeat`;
+}
+
 function FocusTodoRow({
   todo,
   locale,
@@ -139,7 +146,10 @@ function FocusTodoRow({
     <div
       data-tauri-no-drag
       className="flex min-h-12 cursor-default items-center gap-1 px-2 sm:px-3"
-      style={{ borderBottom: `1px solid var(--ln-theme-border-light)` }}
+      style={{
+        borderBottom: "1px solid var(--ln-theme-border-light)",
+        background: progressBackground(todo.progress),
+      }}
     >
       {todo.isRecurring ? (
         <button
@@ -171,7 +181,7 @@ function FocusTodoRow({
       )}
       <div className="flex min-w-0 flex-1 flex-col py-2">
         <span
-          className="whitespace-pre-wrap text-sm leading-snug"
+          className="whitespace-pre-wrap [overflow-wrap:anywhere] text-sm leading-snug"
           style={{ color: "var(--ln-theme-text)" }}
         >
           {todo.text || (locale === "zh-CN" ? "（空）" : "(empty)")}
@@ -324,7 +334,8 @@ function ManagementTodoRow({
       style={{
         ...style,
         borderBottom: `1px solid var(--ln-theme-border-light)`,
-        background: selected ? "var(--ln-theme-surface-active)" : "transparent",
+        background: progressBackground(todo.progress),
+        backgroundColor: selected ? "var(--ln-theme-surface-active)" : undefined,
       }}
     >
       {/* 循环待办：显示可点击的完成按钮（带循环角标） */}
@@ -394,7 +405,7 @@ function ManagementTodoRow({
               ) : null}
               <span
                 className={
-                  "min-w-0 flex-1 whitespace-pre-wrap text-sm leading-snug" +
+                  "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-sm leading-snug" +
                   (todo.completed && !todo.isRecurring ? " opacity-50 line-through" : "")
                 }
                 style={{ color: "var(--ln-theme-text)" }}
@@ -421,62 +432,64 @@ function ManagementTodoRow({
           </div>
         )}
       </button>
-      <Tooltip
-        placement="bottom"
-        align="end"
-        trigger="manual"
-        open={noteTipOpen && !notePopoverOpen}
-        content={
-          hasProgress || hasNote ? (
-            <>
-              {hasProgress ? (
-                <div className="mb-1 flex items-center gap-2">
-                  <span style={{ color: "var(--ln-theme-text-secondary)" }}>
-                    {locale === "zh-CN" ? "进度" : "Progress"}
-                  </span>
-                  <span className="font-semibold tabular-nums">{todo.progress}%</span>
-                </div>
-              ) : null}
-              {hasNote ? (
-                <div className="whitespace-pre-wrap break-words leading-snug" style={{ color: "var(--ln-theme-text)" }}>
-                  {todo.note}
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <div style={{ color: "var(--ln-theme-text-secondary)" }}>
-              {locale === "zh-CN" ? "点击添加备注与进度" : "Click to add note & progress"}
-            </div>
-          )
-        }
-      >
+      <div className="hidden shrink-0 items-center gap-1 group-hover:flex group-has-[:focus-visible]:flex focus-within:flex [@media(hover:none)]:flex">
+        <Tooltip
+          placement="bottom"
+          align="end"
+          trigger="manual"
+          open={noteTipOpen && !notePopoverOpen}
+          content={
+            hasProgress || hasNote ? (
+              <>
+                {hasProgress ? (
+                  <div className="mb-1 flex items-center gap-2">
+                    <span style={{ color: "var(--ln-theme-text-secondary)" }}>
+                      {locale === "zh-CN" ? "进度" : "Progress"}
+                    </span>
+                    <span className="font-semibold tabular-nums">{todo.progress}%</span>
+                  </div>
+                ) : null}
+                {hasNote ? (
+                  <div className="whitespace-pre-wrap break-words leading-snug" style={{ color: "var(--ln-theme-text)" }}>
+                    {todo.note}
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div style={{ color: "var(--ln-theme-text-secondary)" }}>
+                {locale === "zh-CN" ? "点击添加备注与进度" : "Click to add note & progress"}
+              </div>
+            )
+          }
+        >
+          <RowActionIcon
+            aria-label={locale === "zh-CN" ? "备注与进度" : "Note & progress"}
+            style={{ color: "var(--ln-theme-text-secondary)" }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseEnter={() => setNoteTipOpen(true)}
+            onMouseLeave={() => setNoteTipOpen(false)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setNoteTipOpen(false);
+              onOpenNote?.(notePopoverOpen ? null : todo.id);
+            }}
+          >
+            <NoteIcon className="h-4 w-4" />
+          </RowActionIcon>
+        </Tooltip>
         <RowActionIcon
-          aria-label={locale === "zh-CN" ? "备注与进度" : "Note & progress"}
-          style={{ color: "var(--ln-theme-text-secondary)" }}
+          variant="danger"
+          aria-label={locale === "zh-CN" ? "删除待办" : "Delete todo"}
+          style={{ color: trashColor }}
           onPointerDown={(e) => e.stopPropagation()}
-          onMouseEnter={() => setNoteTipOpen(true)}
-          onMouseLeave={() => setNoteTipOpen(false)}
           onClick={(e) => {
             e.stopPropagation();
-            setNoteTipOpen(false);
-            onOpenNote?.(notePopoverOpen ? null : todo.id);
+            onRequestDelete();
           }}
         >
-          <NoteIcon className="h-4 w-4" />
+          <TrashIcon className="h-4 w-4" />
         </RowActionIcon>
-      </Tooltip>
-      <RowActionIcon
-        variant="danger"
-        aria-label={locale === "zh-CN" ? "删除待办" : "Delete todo"}
-        style={{ color: trashColor }}
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={(e) => {
-          e.stopPropagation();
-          onRequestDelete();
-        }}
-      >
-        <TrashIcon className="h-4 w-4" />
-      </RowActionIcon>
+      </div>
       {/* 备注与进度气泡卡片 */}
       {notePopoverOpen ? (
         <div

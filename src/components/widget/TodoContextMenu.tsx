@@ -20,6 +20,8 @@ interface TodoContextMenuProps {
   locale: Locale;
   x: number;
   y: number;
+  progress: number;
+  onProgressChange: (progress: number) => void;
   completed: boolean;
   pinned: boolean;
   dueDate: number;
@@ -42,6 +44,8 @@ export function TodoContextMenu({
   locale,
   x,
   y,
+  progress,
+  onProgressChange,
   completed,
   pinned,
   dueDate,
@@ -105,6 +109,20 @@ export function TodoContextMenu({
       className="fixed z-[150] max-h-[calc(100%-8px)] min-w-[10rem] overflow-y-auto rounded-lg border border-neutral-200 bg-white py-1 shadow-lg"
       role="menu"
     >
+      <label className="flex items-center gap-2 border-b border-neutral-100 px-3 py-2 text-xs text-neutral-700">
+        {locale === "zh-CN" ? "进度" : "Progress"}
+        <input
+          data-tauri-no-drag
+          type="range"
+          min={0}
+          max={100}
+          step={5}
+          value={progress}
+          className="min-w-0 w-20 flex-1 cursor-pointer accent-sky-500"
+          onChange={(e) => onProgressChange(e.currentTarget.valueAsNumber)}
+        />
+        <span className="w-9 text-right tabular-nums">{progress}%</span>
+      </label>
       <button
         type="button"
         className={item}
