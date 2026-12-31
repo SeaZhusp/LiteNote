@@ -4,7 +4,7 @@ use std::cell::Cell;
 use windows::{
     core::w,
     Win32::{
-        Foundation::{HINSTANCE, HWND, RECT},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{GetSysColorBrush, COLOR_HIGHLIGHT},
         UI::WindowsAndMessaging::*,
     },
@@ -23,6 +23,10 @@ pub(super) fn clear() {
     }
 }
 
+unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    DefWindowProcW(hwnd, msg, w, l)
+}
+
 unsafe fn create(owner: HWND) -> Option<HWND> {
     let instance = HINSTANCE(GetWindowLongPtrW(owner, GWLP_HINSTANCE) as *mut _);
     let class = w!("LiteNoteSizeGuide");
@@ -31,7 +35,7 @@ unsafe fn create(owner: HWND) -> Option<HWND> {
         RegisterClassW(&WNDCLASSW {
             lpszClassName: class,
             hInstance: instance,
-            lpfnWndProc: Some(DefWindowProcW),
+            lpfnWndProc: Some(guide_proc),
             hbrBackground: GetSysColorBrush(COLOR_HIGHLIGHT),
             ..Default::default()
         });
