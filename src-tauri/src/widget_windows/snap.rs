@@ -42,30 +42,42 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     let key = hwnd.0 as isize;
     match msg {
-        WM_SIZING => {
+        WM_MOVING | WM_SIZING => {
             let result = DefSubclassProc(hwnd, msg, w, l);
+            let moving = msg == WM_MOVING;
+            WIDGETS.with_borrow_mut(|all| {
+                if let Some(item) = all.get_mut(&key) {
+                    item.moved = moving;
+                }
+            });
             if l.0 != 0 && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 {
-                // WM_SIZING supplies a writable screen-space RECT until we return.
+                // Windows owns this RECT. Moves only preview the release position.
                 let proposed = &mut *(l.0 as *mut RECT);
-                if let Some(r) = snap(hwnd, *proposed, Some(w.0 as u32)) {
-                    *proposed = r;
-                    return LRESULT(1);
+                let edge = (!moving).then_some(w.0 as u32);
+                if let Some((hit, dpi)) = snap(hwnd, *proposed, edge) {
+                    guides::show(hwnd, hit, dpi);
+                    if !moving {
+                        *proposed = hit.bounds;
+                        return LRESULT(1);
+                    }
+                    return result;
                 }
             }
             guides::clear();
             return result;
         }
-        WM_ENTERSIZEMOVE | WM_MOVING => WIDGETS.with_borrow_mut(|all| {
-            if let Some(item) = all.get_mut(&key) {
-                item.moved = msg == WM_MOVING;
-            }
-        }),
-        WM_CANCELMODE | WM_NCDESTROY => {
+        WM_ENTERSIZEMOVE | WM_CANCELMODE => {
             guides::clear();
-            if msg == WM_NCDESTROY {
-                WIDGETS.with_borrow_mut(|all| all.remove(&key));
-                let _ = RemoveWindowSubclass(hwnd, Some(callback), ID);
-            }
+            WIDGETS.with_borrow_mut(|all| {
+                if let Some(item) = all.get_mut(&key) {
+                    item.moved = false;
+                }
+            });
+        }
+        WM_NCDESTROY => {
+            guides::clear();
+            WIDGETS.with_borrow_mut(|all| all.remove(&key));
+            let _ = RemoveWindowSubclass(hwnd, Some(callback), ID);
         }
         WM_EXITSIZEMOVE => {
             guides::clear();
@@ -76,7 +88,8 @@ unsafe extern "system" fn callback(
             if moved && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 {
                 let mut current = RECT::default();
                 if GetWindowRect(hwnd, &mut current).is_ok() {
-                    if let Some(r) = snap(hwnd, current, None) {
+                    if let Some((hit, _)) = snap(hwnd, current, None) {
+                        let r = hit.bounds;
                         let _ = SetWindowPos(
                             hwnd,
                             None,
@@ -95,7 +108,7 @@ unsafe extern "system" fn callback(
     DefSubclassProc(hwnd, msg, w, l)
 }
 
-unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<RECT> {
+unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i32)> {
     if IsZoomed(hwnd).as_bool() {
         return None;
     }
@@ -133,15 +146,12 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<RECT> {
         }
     }
     let dpi = GetDpiForWindow(hwnd).max(1) as i32;
-    match edge {
+    let hit = match edge {
         Some(_) if compact => None,
-        Some(edge) => {
-            let hit = resized(current, edge, &others, info.rcWork, dpi)?;
-            guides::show(hwnd, hit, dpi);
-            Some(hit.bounds)
-        }
+        Some(edge) => resized(current, edge, &others, info.rcWork, dpi),
         None => placement(current, &others, info.rcWork, 16 * dpi / 96),
-    }
+    }?;
+    Some((hit, dpi))
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +248,7 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
     })
 }
 
-fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Option<RECT> {
+fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Option<Match> {
     let mut best = None;
     let (sw, sh) = (src.right - src.left, src.bottom - src.top);
     for &(dst, _) in others {
@@ -301,16 +311,52 @@ fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Opti
             }
             let score = (gap.abs(), offset.abs());
             if best.as_ref().is_none_or(|(prev, _)| score < *prev) {
-                best = Some((score, r));
+                best = Some((score, (r, dst)));
             }
         }
     }
-    best.map(|(_, r)| r)
+    // The long guide joins the aligned edges, the short one marks the seam.
+    best.map(|(_, (r, dst))| {
+        let side_by_side = r.left == dst.right || r.right == dst.left;
+        let (horizontal, vertical) = if side_by_side {
+            (
+                (r.left.min(dst.left), r.right.max(dst.right), r.top),
+                (r.top, r.bottom.min(dst.bottom), r.left.max(dst.left)),
+            )
+        } else {
+            (
+                (r.left, r.right.min(dst.right), r.top.max(dst.top)),
+                (r.top.min(dst.top), r.bottom.max(dst.bottom), r.left),
+            )
+        };
+        Match {
+            bounds: r,
+            horizontal: Some(horizontal),
+            vertical: Some(vertical),
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Option<RECT> {
+        super::placement(src, others, area, limit).map(|hit| hit.bounds)
+    }
+    #[test]
+    fn move_guides_preview_the_final_position_on_all_sides() {
+        let peers = [(rect(-900, 400, 300, 350), false)];
+        for (x, y, h, v) in [
+            (-590, 420, (-900, -360, 400), (400, 680, -600)),
+            (-1135, 420, (-1140, -600, 400), (400, 680, -900)),
+            (-890, 742, (-900, -660, 750), (400, 1030, -900)),
+            (-890, 112, (-900, -660, 400), (120, 750, -900)),
+        ] {
+            let hit = super::placement(rect(x, y, 240, 280), &peers, AREA, 16).unwrap();
+            assert_eq!(hit.horizontal, Some(h));
+            assert_eq!(hit.vertical, Some(v));
+        }
+    }
     fn resized(
         src: RECT,
         edge: u32,
