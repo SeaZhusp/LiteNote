@@ -4,7 +4,7 @@ use std::cell::Cell;
 use windows::{
     core::w,
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::*,
         UI::WindowsAndMessaging::*,
     },
@@ -56,12 +56,28 @@ unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
         }
         LINES.set(lines);
     }
-    if msg == WM_PAINT {
-        let mut ps = PAINTSTRUCT::default();
-        let dc = BeginPaint(hwnd, &mut ps);
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        let _ = GetClientRect(hwnd, &mut rect);
-        let value = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    DefWindowProcW(hwnd, msg, w, l)
+}
+
+// The native move loop can defer WM_PAINT for transparent sibling windows.
+// Submit a complete bitmap with its screen position in one compositor update.
+unsafe fn render(hwnd: HWND, (x, y, width, height): (i32, i32, i32, i32), value: isize) -> bool {
+    let screen = GetDC(None);
+    if screen.is_invalid() {
+        return false;
+    }
+    let dc = CreateCompatibleDC(Some(screen));
+    let bitmap = CreateCompatibleBitmap(screen, width, height);
+    ReleaseDC(None, screen);
+    let mut painted = false;
+    if !dc.is_invalid() && !bitmap.is_invalid() {
+        let previous = SelectObject(dc, bitmap.into());
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
         // COLORREF is stored in BGR order. A negative value denotes a gap bar.
         if value == 0 {
             FillRect(dc, &rect, GetSysColorBrush(COLOR_HIGHLIGHT));
@@ -100,13 +116,37 @@ unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             SelectObject(dc, old);
             let _ = DeleteObject(font.into());
         }
-        let _ = EndPaint(hwnd, &ps);
-        return LRESULT(0);
+        let blend = BLENDFUNCTION {
+            SourceConstantAlpha: if value == 0 { 235 } else { 245 },
+            ..Default::default()
+        };
+        painted = UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&POINT { x, y }),
+            Some(&SIZE {
+                cx: width,
+                cy: height,
+            }),
+            Some(dc),
+            Some(&POINT::default()),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+        .is_ok();
+        SelectObject(dc, previous);
     }
-    DefWindowProcW(hwnd, msg, w, l)
+    if !bitmap.is_invalid() {
+        let _ = DeleteObject(bitmap.into());
+    }
+    if !dc.is_invalid() {
+        let _ = DeleteDC(dc);
+    }
+    painted
 }
 
-unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
+unsafe fn create(owner: HWND) -> Option<HWND> {
     let instance = HINSTANCE(GetWindowLongPtrW(owner, GWLP_HINSTANCE) as *mut _);
     let class = w!("LiteNoteSizeGuide");
     static REGISTER: std::sync::Once = std::sync::Once::new();
@@ -118,7 +158,7 @@ unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
             ..Default::default()
         });
     });
-    let line = CreateWindowExW(
+    CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         class,
         w!(""),
@@ -132,9 +172,7 @@ unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
         Some(instance),
         None,
     )
-    .ok()?;
-    let _ = SetLayeredWindowAttributes(line, Default::default(), alpha, LWA_ALPHA);
-    Some(line)
+    .ok()
 }
 
 pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
@@ -176,9 +214,9 @@ pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
             return;
         }
         let mut line = LINES.get()[i];
-        if let Some(((x, y, w, h), value)) = segment {
+        if let Some((rect, value)) = segment {
             if line.is_none() {
-                line = create(owner, if value == 0 { 235 } else { 245 });
+                line = create(owner);
                 if REVISION.get() != revision {
                     if let Some(h) = line {
                         let _ = DestroyWindow(h);
@@ -191,18 +229,22 @@ pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
             }
             if let Some(line) = line {
                 SetTimer(Some(line), 1, 900, None);
-                if GetWindowLongPtrW(line, GWLP_USERDATA) != value {
-                    SetWindowLongPtrW(line, GWLP_USERDATA, value);
-                    let _ = InvalidateRect(Some(line), None, false);
+                if !render(line, rect, value) {
+                    let _ = DestroyWindow(line);
+                    continue;
                 }
+                if REVISION.get() != revision {
+                    return;
+                }
+                SetWindowLongPtrW(line, GWLP_USERDATA, value);
                 let _ = SetWindowPos(
                     line,
                     Some(HWND_TOPMOST),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
                 );
             }
         } else if let Some(line) = line {
