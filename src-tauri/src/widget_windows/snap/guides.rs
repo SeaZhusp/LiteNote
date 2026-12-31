@@ -31,9 +31,13 @@ unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
         let _ = GetClientRect(hwnd, &mut rect);
         let value = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         // COLORREF is stored in BGR order. A negative value denotes a gap bar.
-        let brush = CreateSolidBrush(COLORREF(if value == 0 { 0x4242ef } else { 0x8726dd }));
-        FillRect(dc, &rect, brush);
-        let _ = DeleteObject(brush.into());
+        if value == 0 {
+            FillRect(dc, &rect, GetSysColorBrush(COLOR_HIGHLIGHT));
+        } else {
+            let brush = CreateSolidBrush(COLORREF(0x8726dd));
+            FillRect(dc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+        }
         if value > 0 {
             let font = CreateFontW(
                 -rect.bottom * 2 / 3,
@@ -104,7 +108,7 @@ unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
 pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
     let mut lines = LINES.get();
     let px = |v: i32| ((v * dpi + 48) / 96).max(1);
-    let thickness = px(1);
+    let thickness = px(2);
     let mut overlays = [None; 10];
     for (slot, segment) in overlays.iter_mut().zip(guide_segments(hit, thickness)) {
         *slot = segment.map(|rect| (rect, 0isize));
@@ -114,17 +118,20 @@ pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
             continue;
         };
         for (i, (a, b)) in gap.spans.into_iter().enumerate() {
+            if b <= a {
+                continue;
+            }
             let slot = 2 + axis * 4 + i * 2;
             let mid = a + (b - a) / 2;
             let c = gap.cross;
             let (bar, label) = if axis == 0 {
                 (
-                    (a, c, b - a, thickness),
+                    (a, c, b - a, px(1)),
                     (mid - px(16), c - px(21), px(32), px(18)),
                 )
             } else {
                 (
-                    (c, a, thickness, b - a),
+                    (c, a, px(1), b - a),
                     (c + px(3), mid - px(9), px(32), px(18)),
                 )
             };
@@ -135,7 +142,7 @@ pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
     for (slot, segment) in lines.iter_mut().zip(overlays) {
         if let Some(((x, y, w, h), value)) = segment {
             if slot.is_none() {
-                *slot = create(owner, 245);
+                *slot = create(owner, if value == 0 { 235 } else { 245 });
             }
             if let Some(line) = *slot {
                 if GetWindowLongPtrW(line, GWLP_USERDATA) != value {
