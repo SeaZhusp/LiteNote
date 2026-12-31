@@ -62,14 +62,7 @@ unsafe fn create(owner: HWND) -> Option<HWND> {
 pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
     let mut lines = LINES.get();
     let thickness = (2 * dpi / 96).max(2);
-    let horizontal = |r: RECT| (r.left, r.bottom - thickness, r.right - r.left, thickness);
-    let vertical = |r: RECT| (r.right - thickness, r.top, thickness, r.bottom - r.top);
-    let segments = [
-        hit.width_ref.map(|_| horizontal(hit.bounds)),
-        hit.width_ref.map(horizontal),
-        hit.height_ref.map(|_| vertical(hit.bounds)),
-        hit.height_ref.map(vertical),
-    ];
+    let segments = guide_segments(hit, thickness);
     for (slot, segment) in lines.iter_mut().zip(segments) {
         if let Some((x, y, w, h)) = segment {
             if slot.is_none() {
@@ -91,4 +84,50 @@ pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
         }
     }
     LINES.set(lines);
+}
+
+fn guide_segments(hit: Match, thickness: i32) -> [Option<(i32, i32, i32, i32)>; 4] {
+    let horizontal = |r: RECT| (r.left, r.bottom - thickness, r.right - r.left, thickness);
+    let vertical = |r: RECT| (r.right - thickness, r.top, thickness, r.bottom - r.top);
+    [
+        hit.height_ref.map(|_| horizontal(hit.bounds)),
+        hit.height_ref.map(horizontal),
+        hit.width_ref.map(|_| vertical(hit.bounds)),
+        hit.width_ref.map(vertical),
+    ]
+}
+
+#[test]
+fn height_marks_bottom_and_width_marks_right() {
+    let bounds = RECT {
+        left: 10,
+        top: 20,
+        right: 310,
+        bottom: 420,
+    };
+    let peer = RECT {
+        left: 350,
+        top: 30,
+        right: 650,
+        bottom: 430,
+    };
+    let mut hit = Match {
+        bounds,
+        width_ref: None,
+        height_ref: Some(peer),
+    };
+    assert_eq!(
+        guide_segments(hit, 2),
+        [
+            Some((10, 418, 300, 2)),
+            Some((350, 428, 300, 2)),
+            None,
+            None
+        ]
+    );
+    hit.width_ref = hit.height_ref.take();
+    assert_eq!(
+        guide_segments(hit, 2),
+        [None, None, Some((308, 20, 2, 400)), Some((648, 30, 2, 400))]
+    );
 }
