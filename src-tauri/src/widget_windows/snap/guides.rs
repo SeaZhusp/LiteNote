@@ -11,10 +11,20 @@ use windows::{
 };
 
 thread_local! {
+    static REVISION: Cell<u64> = const { Cell::new(0) };
     static LINES: Cell<[Option<HWND>;10]> = const { Cell::new([None;10]) };
 }
 
+// Creating or positioning an HWND can pump nested messages. A nested show or
+// clear supersedes the outer update, which must never overwrite newer handles.
+fn next_revision() -> u64 {
+    let revision = REVISION.get().wrapping_add(1);
+    REVISION.set(revision);
+    revision
+}
+
 pub(super) fn clear() {
+    next_revision();
     let lines = LINES.replace([None; 10]);
     for line in lines.into_iter().flatten() {
         unsafe {
@@ -24,6 +34,28 @@ pub(super) fn clear() {
 }
 
 unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_TIMER && w.0 == 1 {
+        // Recover if a cancelled move never sent its final WM_EXITSIZEMOVE.
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut info).is_ok()
+            && !info.flags.contains(GUI_INMOVESIZE)
+        {
+            let _ = DestroyWindow(hwnd);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_NCDESTROY {
+        let mut lines = LINES.get();
+        for slot in &mut lines {
+            if *slot == Some(hwnd) {
+                *slot = None;
+            }
+        }
+        LINES.set(lines);
+    }
     if msg == WM_PAINT {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -106,7 +138,7 @@ unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
 }
 
 pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
-    let mut lines = LINES.get();
+    let revision = next_revision();
     let px = |v: i32| ((v * dpi + 48) / 96).max(1);
     let thickness = px(2);
     let mut overlays = [None; 10];
@@ -139,12 +171,26 @@ pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
             overlays[slot + 1] = Some((label, (((b - a) * 96 + dpi / 2) / dpi).max(1) as isize));
         }
     }
-    for (slot, segment) in lines.iter_mut().zip(overlays) {
+    for (i, segment) in overlays.into_iter().enumerate() {
+        if REVISION.get() != revision {
+            return;
+        }
+        let mut line = LINES.get()[i];
         if let Some(((x, y, w, h), value)) = segment {
-            if slot.is_none() {
-                *slot = create(owner, if value == 0 { 235 } else { 245 });
+            if line.is_none() {
+                line = create(owner, if value == 0 { 235 } else { 245 });
+                if REVISION.get() != revision {
+                    if let Some(h) = line {
+                        let _ = DestroyWindow(h);
+                    }
+                    return;
+                }
+                let mut slots = LINES.get();
+                slots[i] = line;
+                LINES.set(slots);
             }
-            if let Some(line) = *slot {
+            if let Some(line) = line {
+                SetTimer(Some(line), 1, 900, None);
                 if GetWindowLongPtrW(line, GWLP_USERDATA) != value {
                     SetWindowLongPtrW(line, GWLP_USERDATA, value);
                     let _ = InvalidateRect(Some(line), None, false);
@@ -159,11 +205,10 @@ pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
-        } else if let Some(line) = slot.take() {
+        } else if let Some(line) = line {
             let _ = DestroyWindow(line);
         }
     }
-    LINES.set(lines);
 }
 
 fn guide_segments(hit: Match, thickness: i32) -> [Option<(i32, i32, i32, i32)>; 2] {
