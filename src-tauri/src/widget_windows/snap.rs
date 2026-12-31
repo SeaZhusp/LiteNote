@@ -1,6 +1,7 @@
 //! Interactive moves align positions on release. During resize, adjust only the
 //! dragged edges of Windows' proposed rectangle, never the reference window.
 mod guides;
+mod layout;
 use std::{cell::RefCell, collections::BTreeMap};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -16,7 +17,8 @@ use windows::Win32::{
 #[derive(Default)]
 struct Widget {
     compact: bool,
-    moved: bool,
+    preview: Option<RECT>,
+    origin: Option<RECT>,
 }
 
 // All widget HWNDs belong to Tauri's UI thread. Never call Tauri or access
@@ -45,17 +47,15 @@ unsafe extern "system" fn callback(
         WM_MOVING | WM_SIZING => {
             let result = DefSubclassProc(hwnd, msg, w, l);
             let moving = msg == WM_MOVING;
-            WIDGETS.with_borrow_mut(|all| {
-                if let Some(item) = all.get_mut(&key) {
-                    item.moved = moving;
-                }
-            });
             if l.0 != 0 && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 {
                 // Windows owns this RECT. Moves only preview the release position.
                 let proposed = &mut *(l.0 as *mut RECT);
                 let edge = (!moving).then_some(w.0 as u32);
                 if let Some((hit, dpi)) = snap(hwnd, *proposed, edge) {
-                    guides::show(hwnd, hit, dpi);
+                    if moving {
+                        remember(key, Some(hit.bounds));
+                    }
+                    guides::show(hwnd, hit, dpi, moving);
                     if !moving {
                         *proposed = hit.bounds;
                         return LRESULT(1);
@@ -63,14 +63,19 @@ unsafe extern "system" fn callback(
                     return result;
                 }
             }
+            remember(key, None);
             guides::clear();
             return result;
         }
         WM_ENTERSIZEMOVE | WM_CANCELMODE => {
             guides::clear();
+            let mut rect = RECT::default();
+            let origin =
+                (msg == WM_ENTERSIZEMOVE && GetWindowRect(hwnd, &mut rect).is_ok()).then_some(rect);
             WIDGETS.with_borrow_mut(|all| {
                 if let Some(item) = all.get_mut(&key) {
-                    item.moved = false;
+                    item.preview = None;
+                    item.origin = origin;
                 }
             });
         }
@@ -81,31 +86,37 @@ unsafe extern "system" fn callback(
         }
         WM_EXITSIZEMOVE => {
             guides::clear();
-            let moved = WIDGETS.with_borrow_mut(|all| {
-                all.get_mut(&key)
-                    .is_some_and(|item| std::mem::take(&mut item.moved))
-            });
-            if moved && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 {
+            let preview = WIDGETS.with_borrow(|all| all.get(&key).and_then(|item| item.preview));
+            if let Some(r) = preview {
                 let mut current = RECT::default();
-                if GetWindowRect(hwnd, &mut current).is_ok() {
-                    if let Some((hit, _)) = snap(hwnd, current, None) {
-                        let r = hit.bounds;
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            r.left,
-                            r.top,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                        );
-                    }
+                if GetAsyncKeyState(VK_MENU.0 as i32) >= 0
+                    && GetWindowRect(hwnd, &mut current).is_ok()
+                    && snap(hwnd, current, None).is_some_and(|(hit, _)| hit.bounds == r)
+                {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
                 }
             }
+            remember(key, None);
         }
         _ => {}
     }
     DefSubclassProc(hwnd, msg, w, l)
+}
+
+fn remember(key: isize, preview: Option<RECT>) {
+    WIDGETS.with_borrow_mut(|all| {
+        if let Some(item) = all.get_mut(&key) {
+            item.preview = preview;
+        }
+    });
 }
 
 unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i32)> {
@@ -116,12 +127,8 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !GetMonitorInfoW(
-        MonitorFromRect(&current, MONITOR_DEFAULTTONEAREST),
-        &mut info,
-    )
-    .as_bool()
-    {
+    let monitor = MonitorFromRect(&current, MONITOR_DEFAULTTONEAREST);
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
         return None;
     }
     let key = hwnd.0 as isize;
@@ -141,6 +148,7 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i
         if IsWindowVisible(peer).as_bool()
             && !IsIconic(peer).as_bool()
             && GetWindowRect(peer, &mut rect).is_ok()
+            && (edge.is_some() || MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) == monitor)
         {
             others.push((rect, small));
         }
@@ -149,7 +157,22 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i
     let hit = match edge {
         Some(_) if compact => None,
         Some(edge) => resized(current, edge, &others, info.rcWork, dpi),
-        None => placement(current, &others, info.rcWork, 16 * dpi / 96),
+        None => {
+            let (origin, previous) = WIDGETS.with_borrow(|all| {
+                all.get(&key)
+                    .map(|w| (w.origin, w.preview))
+                    .unwrap_or_default()
+            });
+            layout::arrange(
+                current,
+                &others,
+                info.rcWork,
+                dpi,
+                compact,
+                origin,
+                previous,
+            )
+        }
     }?;
     Some((hit, dpi))
 }
@@ -248,115 +271,9 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
     })
 }
 
-fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Option<Match> {
-    let mut best = None;
-    let (sw, sh) = (src.right - src.left, src.bottom - src.top);
-    for &(dst, _) in others {
-        let (dw, dh) = (dst.right - dst.left, dst.bottom - dst.top);
-        let (w, h) = (sw, sh);
-        let horizontal = src.right.min(dst.right) - src.left.max(dst.left);
-        let vertical = src.bottom.min(dst.bottom) - src.top.max(dst.top);
-        for (gap, offset, overlap, span, x, y) in [
-            (
-                src.left - dst.right,
-                src.top - dst.top,
-                vertical,
-                sh.min(dh),
-                dst.right,
-                dst.top,
-            ),
-            (
-                src.right - dst.left,
-                src.top - dst.top,
-                vertical,
-                sh.min(dh),
-                dst.left - w,
-                dst.top,
-            ),
-            (
-                src.top - dst.bottom,
-                src.left - dst.left,
-                horizontal,
-                sw.min(dw),
-                dst.left,
-                dst.bottom,
-            ),
-            (
-                src.bottom - dst.top,
-                src.left - dst.left,
-                horizontal,
-                sw.min(dw),
-                dst.left,
-                dst.top - h,
-            ),
-        ] {
-            if gap.abs() > limit || overlap * 2 < span || w <= 0 || h <= 0 {
-                continue;
-            }
-            let r = RECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            };
-            if x < area.left
-                || y < area.top
-                || r.right > area.right
-                || r.bottom > area.bottom
-                || others.iter().any(|(o, _)| {
-                    x < o.right && r.right > o.left && y < o.bottom && r.bottom > o.top
-                })
-            {
-                continue;
-            }
-            let score = (gap.abs(), offset.abs());
-            if best.as_ref().is_none_or(|(prev, _)| score < *prev) {
-                best = Some((score, (r, dst)));
-            }
-        }
-    }
-    // The long guide joins the aligned edges, the short one marks the seam.
-    best.map(|(_, (r, dst))| {
-        let side_by_side = r.left == dst.right || r.right == dst.left;
-        let (horizontal, vertical) = if side_by_side {
-            (
-                (r.left.min(dst.left), r.right.max(dst.right), r.top),
-                (r.top, r.bottom.min(dst.bottom), r.left.max(dst.left)),
-            )
-        } else {
-            (
-                (r.left, r.right.min(dst.right), r.top.max(dst.top)),
-                (r.top.min(dst.top), r.bottom.max(dst.bottom), r.left),
-            )
-        };
-        Match {
-            bounds: r,
-            horizontal: Some(horizontal),
-            vertical: Some(vertical),
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn placement(src: RECT, others: &[(RECT, bool)], area: RECT, limit: i32) -> Option<RECT> {
-        super::placement(src, others, area, limit).map(|hit| hit.bounds)
-    }
-    #[test]
-    fn move_guides_preview_the_final_position_on_all_sides() {
-        let peers = [(rect(-900, 400, 300, 350), false)];
-        for (x, y, h, v) in [
-            (-590, 420, (-900, -360, 400), (400, 680, -600)),
-            (-1135, 420, (-1140, -600, 400), (400, 680, -900)),
-            (-890, 742, (-900, -660, 750), (400, 1030, -900)),
-            (-890, 112, (-900, -660, 400), (120, 750, -900)),
-        ] {
-            let hit = super::placement(rect(x, y, 240, 280), &peers, AREA, 16).unwrap();
-            assert_eq!(hit.horizontal, Some(h));
-            assert_eq!(hit.vertical, Some(v));
-        }
-    }
     fn resized(
         src: RECT,
         edge: u32,
@@ -393,42 +310,6 @@ mod tests {
         right: 0,
         bottom: 1200,
     };
-    #[test]
-    fn matches_all_four_sides_on_negative_desktop() {
-        let target = rect(-900, 400, 300, 350);
-        for (x, y, a, b) in [
-            (-590, 420, -600, 400),
-            (-1135, 420, -1140, 400),
-            (-890, 742, -900, 750),
-            (-890, 112, -900, 120),
-        ] {
-            assert_eq!(
-                placement(rect(x, y, 240, 280), &[(target, false)], AREA, 16),
-                Some(rect(a, b, 240, 280))
-            );
-        }
-    }
-    #[test]
-    fn ignores_distant_corners_obstacles_and_offscreen_results() {
-        let target = rect(-900, 400, 300, 350);
-        for src in [rect(-583, 420, 240, 280), rect(-595, 730, 240, 280)] {
-            assert_eq!(placement(src, &[(target, false)], AREA, 16), None);
-        }
-        let src = rect(-595, 420, 240, 280);
-        assert_eq!(
-            placement(
-                src,
-                &[(target, false), (rect(-450, 500, 100, 100), false)],
-                AREA,
-                16
-            ),
-            None
-        );
-        assert_eq!(
-            placement(src, &[(target, false)], rect(-1600, 0, 1230, 1200), 16),
-            None
-        );
-    }
     #[test]
     fn corners_choose_independent_reference_windows() {
         let refs = [

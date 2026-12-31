@@ -1,4 +1,4 @@
-//! Mouse-transparent native guides stay responsive inside the modal resize loop.
+//! Mouse-transparent native overlays for the modal move/resize loop.
 use super::Match;
 use std::cell::Cell;
 use windows::{
@@ -11,10 +11,12 @@ use windows::{
 };
 
 thread_local! {
+    static PREVIEW: Cell<Option<HWND>> = const { Cell::new(None) };
     static LINES: Cell<[Option<HWND>;2]> = const { Cell::new([None;2]) };
 }
 
 pub(super) fn clear() {
+    hide_preview();
     let lines = LINES.replace([None; 2]);
     for line in lines.into_iter().flatten() {
         unsafe {
@@ -27,7 +29,7 @@ unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     DefWindowProcW(hwnd, msg, w, l)
 }
 
-unsafe fn create(owner: HWND) -> Option<HWND> {
+unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
     let instance = HINSTANCE(GetWindowLongPtrW(owner, GWLP_HINSTANCE) as *mut _);
     let class = w!("LiteNoteSizeGuide");
     static REGISTER: std::sync::Once = std::sync::Once::new();
@@ -55,18 +57,43 @@ unsafe fn create(owner: HWND) -> Option<HWND> {
         None,
     )
     .ok()?;
-    let _ = SetLayeredWindowAttributes(line, Default::default(), 235, LWA_ALPHA);
+    let _ = SetLayeredWindowAttributes(line, Default::default(), alpha, LWA_ALPHA);
     Some(line)
 }
 
-pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
+fn hide_preview() {
+    if let Some(h) = PREVIEW.take() {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32, moving: bool) {
+    if moving {
+        if let Some(h) = PREVIEW.get().or_else(|| create(owner, 62)) {
+            PREVIEW.set(Some(h));
+            let r = hit.bounds;
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    } else {
+        hide_preview();
+    }
     let mut lines = LINES.get();
     let thickness = (2 * dpi / 96).max(2);
     let segments = guide_segments(hit, thickness);
     for (slot, segment) in lines.iter_mut().zip(segments) {
         if let Some((x, y, w, h)) = segment {
             if slot.is_none() {
-                *slot = create(owner);
+                *slot = create(owner, 235);
             }
             if let Some(line) = *slot {
                 let _ = SetWindowPos(
