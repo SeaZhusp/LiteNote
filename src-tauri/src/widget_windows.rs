@@ -14,6 +14,9 @@ use crate::{
     now_ms, read_setting_bool, read_setting_string, webdav, SETTINGS_UPDATED_EVENT,
 };
 
+#[cfg(target_os = "windows")]
+mod snap;
+
 const WIDGET_PREFIX: &str = "widget-";
 const TRAY_ID: &str = "litenote-tray";
 const LIST_DIALOG_EVENT: &str = "litenote-list-dialog-requested";
@@ -390,6 +393,8 @@ fn display<R: Runtime>(
     cascade: bool,
     deadline: Instant,
 ) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let compact = read_setting_bool(&lists::db(app)?, &window_key(&list.id, "focusMode"), false);
     let origin = cascade
         .then(|| app.get_webview_window(&label(&active_id(app))))
         .flatten();
@@ -431,6 +436,10 @@ fn display<R: Runtime>(
             if Instant::now() >= deadline {
                 let _ = send.send(Err("显示窗口超时".into()));
                 return;
+            }
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = shown.hwnd() {
+                snap::install(hwnd, compact);
             }
             if let Some(origin) = origin {
                 if let (Ok(position), Ok(scale)) = (origin.outer_position(), origin.scale_factor())
@@ -704,6 +713,15 @@ fn apply_setting<R: Runtime>(
 ) -> Result<(), String> {
     set_widget_bool(app, id, key, value)?;
     if let Some(window) = app.get_webview_window(&label(id)) {
+        #[cfg(target_os = "windows")]
+        if key == "focusMode" {
+            let shown = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                if let Ok(hwnd) = shown.hwnd() {
+                    snap::install(hwnd, value);
+                }
+            });
+        }
         if key == "alwaysOnTop" {
             window.set_always_on_top(value).map_err(|e| e.to_string())?;
         }
