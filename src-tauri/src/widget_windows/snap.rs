@@ -147,8 +147,8 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<RECT> {
 #[derive(Clone, Copy)]
 struct Match {
     bounds: RECT,
-    width_ref: Option<RECT>,
-    height_ref: Option<RECT>,
+    horizontal: Option<(i32, i32, i32)>, // x range and y
+    vertical: Option<(i32, i32, i32)>,   // y range and x
 }
 
 fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) -> Option<Match> {
@@ -156,13 +156,11 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
     let top = matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT);
     let width = left || matches!(edge, WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT);
     let height = top || matches!(edge, WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT);
-    let tolerance = 12 * dpi / 96;
+    let tolerance = 16 * dpi / 96;
     let nearby = 128 * dpi / 96;
     let mut out = src;
-    let mut width_ref = None;
-    let mut height_ref = None;
-    let mut best_w = None;
-    let mut best_h = None;
+    let mut x_ref = None;
+    let mut y_ref = None;
     for &(a, compact) in others {
         if compact {
             continue;
@@ -173,41 +171,70 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
         if distance > nearby {
             continue;
         }
-        let dw = (a.right - a.left) - (src.right - src.left);
-        let dh = (a.bottom - a.top) - (src.bottom - src.top);
-        let score_w = (dw.abs(), distance);
-        let score_h = (dh.abs(), distance);
-        if width && dw.abs() <= tolerance && best_w.is_none_or(|old| score_w < old) {
-            let (x, right) = if left {
-                (src.left - dw, src.right)
+        // Compare corresponding desktop edges. The stationary edges may be offset.
+        let (x, delta_x) = if left {
+            (a.left, (a.left - src.left).abs())
+        } else {
+            (a.right, (a.right - src.right).abs())
+        };
+        let (y, delta_y) = if top {
+            (a.top, (a.top - src.top).abs())
+        } else {
+            (a.bottom, (a.bottom - src.bottom).abs())
+        };
+        let score_x = (delta_x, distance);
+        let score_y = (delta_y, distance);
+        if width
+            && (if left {
+                x >= area.left && x < src.right
             } else {
-                (src.left, src.right + dw)
-            };
-            if x >= area.left && right <= area.right {
+                x <= area.right && x > src.left
+            })
+            && delta_x <= tolerance
+            && x_ref.is_none_or(|(old, _)| score_x < old)
+        {
+            if left {
                 out.left = x;
-                out.right = right;
-                best_w = Some(score_w);
-                width_ref = Some(a);
-            }
-        }
-        if height && dh.abs() <= tolerance && best_h.is_none_or(|old| score_h < old) {
-            let (y, bottom) = if top {
-                (src.top - dh, src.bottom)
             } else {
-                (src.top, src.bottom + dh)
-            };
-            if y >= area.top && bottom <= area.bottom {
-                out.top = y;
-                out.bottom = bottom;
-                best_h = Some(score_h);
-                height_ref = Some(a);
+                out.right = x;
             }
+            x_ref = Some((score_x, a));
+        }
+        if height
+            && (if top {
+                y >= area.top && y < src.bottom
+            } else {
+                y <= area.bottom && y > src.top
+            })
+            && delta_y <= tolerance
+            && y_ref.is_none_or(|(old, _)| score_y < old)
+        {
+            if top {
+                out.top = y;
+            } else {
+                out.bottom = y;
+            }
+            y_ref = Some((score_y, a));
         }
     }
-    (width_ref.is_some() || height_ref.is_some()).then_some(Match {
+    let horizontal = y_ref.map(|(_, a)| {
+        (
+            out.left.min(a.left),
+            out.right.max(a.right),
+            if top { out.top } else { out.bottom },
+        )
+    });
+    let vertical = x_ref.map(|(_, a)| {
+        (
+            out.top.min(a.top),
+            out.bottom.max(a.bottom),
+            if left { out.left } else { out.right },
+        )
+    });
+    (horizontal.is_some() || vertical.is_some()).then_some(Match {
         bounds: out,
-        width_ref,
-        height_ref,
+        horizontal,
+        vertical,
     })
 }
 
@@ -294,12 +321,17 @@ mod tests {
         super::resized(src, edge, others, area, dpi).map(|hit| hit.bounds)
     }
     #[test]
-    fn exact_size_keeps_guide_on_dragged_axis_only() {
-        let a = rect(-900, 400, 300, 350);
-        let b = rect(-550, 400, 300, 350);
-        let hit = super::resized(b, WMSZ_RIGHT, &[(a, false)], AREA, 96).unwrap();
-        assert_eq!(hit.width_ref, Some(a));
-        assert_eq!(hit.height_ref, None);
+    fn offset_tops_align_bottoms_and_ignore_equal_heights() {
+        let a = [(rect(-900, 400, 300, 350), false)];
+        let b = rect(-550, 440, 290, 320);
+        let hit = super::resized(b, WMSZ_BOTTOM, &a, AREA, 96).unwrap();
+        assert_eq!(hit.bounds, rect(-550, 440, 290, 310));
+        assert_eq!(hit.horizontal, Some((-900, -260, 750)));
+        assert_eq!(hit.vertical, None);
+        assert_eq!(
+            resized(rect(-550, 440, 290, 350), WMSZ_BOTTOM, &a, AREA, 96),
+            None
+        );
     }
     fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
@@ -352,37 +384,31 @@ mod tests {
         );
     }
     #[test]
-    fn snaps_only_dragged_dimensions() {
-        let a = [(rect(-900, 400, 300, 350), false)];
-        let b = rect(-550, 400, 290, 358);
+    fn corners_choose_independent_reference_windows() {
+        let refs = [
+            (rect(-900, 400, 300, 350), false),
+            (rect(-560, 60, 300, 300), false),
+        ];
+        let b = rect(-550, 410, 280, 330);
         for (edge, expected) in [
-            (WMSZ_LEFT, rect(-560, 400, 300, 358)),
-            (WMSZ_RIGHT, rect(-550, 400, 300, 358)),
-            (WMSZ_TOP, rect(-550, 408, 290, 350)),
-            (WMSZ_BOTTOM, rect(-550, 400, 290, 350)),
-            (WMSZ_TOPLEFT, rect(-560, 408, 300, 350)),
-            (WMSZ_BOTTOMRIGHT, rect(-550, 400, 300, 350)),
+            (WMSZ_LEFT, rect(-560, 410, 290, 330)),
+            (WMSZ_RIGHT, rect(-550, 410, 290, 330)),
+            (WMSZ_TOP, rect(-550, 400, 280, 340)),
+            (WMSZ_BOTTOM, rect(-550, 410, 280, 340)),
+            (WMSZ_TOPLEFT, rect(-560, 400, 290, 340)),
+            (WMSZ_BOTTOMRIGHT, rect(-550, 410, 290, 340)),
         ] {
-            assert_eq!(resized(b, edge, &a, AREA, 96), Some(expected));
+            assert_eq!(resized(b, edge, &refs, AREA, 96), Some(expected));
         }
-        assert_eq!(
-            resized(rect(-550, 400, 310, 400), WMSZ_BOTTOMRIGHT, &a, AREA, 96),
-            Some(rect(-550, 400, 300, 400))
-        );
-        assert_eq!(
-            resized(rect(-550, 400, 360, 360), WMSZ_BOTTOMRIGHT, &a, AREA, 96),
-            Some(rect(-550, 400, 360, 350))
-        );
     }
-
     #[test]
     fn resize_respects_distance_dpi_and_focus() {
         let a = rect(-900, 400, 300, 350);
-        let b = rect(-550, 400, 280, 350);
-        let check = |src, small, dpi| resized(src, WMSZ_RIGHT, &[(a, small)], AREA, dpi);
+        let b = rect(-550, 440, 280, 330);
+        let check = |src, small, dpi| resized(src, WMSZ_BOTTOM, &[(a, small)], AREA, dpi);
         assert_eq!(check(b, false, 96), None);
         assert_eq!(check(b, true, 192), None);
-        assert_eq!(check(b, false, 192), Some(rect(-550, 400, 300, 350)));
-        assert_eq!(check(rect(-350, 400, 295, 350), false, 96), None);
+        assert_eq!(check(b, false, 192), Some(rect(-550, 440, 280, 310)));
+        assert_eq!(check(rect(-350, 440, 280, 310), false, 96), None);
     }
 }
