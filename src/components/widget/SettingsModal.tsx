@@ -1120,7 +1120,7 @@ export function SettingsModal({
           />
           <div>
             <Switch checked={weekly} onChange={setWeekly} label={mk("groupCompletedByWeek")} />
-            <p className="mt-1 text-xs" style={{ color: "var(--ln-theme-text-secondary)" }}>
+            <p className="mt-1 text-xs" style={{ color: "var(--ln-settings-text-secondary)" }}>
               {mk(weekly ? "weeklyPriorityHint" : "dailyPriorityHint")}
             </p>
           </div>

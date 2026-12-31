@@ -583,148 +583,180 @@ fn check_and_notify(app: &AppHandle, db_path: &std::path::Path) {
 
 // ──────────────── 前端调用的 Tauri Commands ────────────────
 
+/// Run synchronous SQLite/file work outside both the UI and async executor threads.
+async fn background<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// 提醒窗口中的用户操作
 /// - action = "snooze": 延后 delayMinutes 分钟，关闭弹窗
 /// - action = "close" : 仅关闭弹窗（「我知道了」/×，不修改数据）
 #[tauri::command]
-fn reminder_action(
+async fn reminder_action(
     app: AppHandle,
     todo_id: String,
     action: String,
     delay_minutes: Option<i64>,
 ) -> Result<(), String> {
-    let conn = lists::db(&app)?;
+    background(move || {
+        let conn = lists::db(&app)?;
 
-    match action.as_str() {
-        "snooze" => {
-            let delay = delay_minutes.unwrap_or(5).max(1);
-            // 在原有截止时间基础上叠加，不是从「现在」计算
-            let current_due: i64 = conn
-                .query_row(
-                    "SELECT due_date FROM todos WHERE id = ?1",
-                    rusqlite::params![todo_id],
-                    |row| row.get(0),
+        match action.as_str() {
+            "snooze" => {
+                let delay = delay_minutes.unwrap_or(5).max(1);
+                // 在原有截止时间基础上叠加，不是从「现在」计算
+                let current_due: i64 = conn
+                    .query_row(
+                        "SELECT due_date FROM todos WHERE id = ?1",
+                        rusqlite::params![todo_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                let new_due = if current_due > 0 {
+                    current_due + delay * 60_000
+                } else {
+                    now_ms() + delay * 60_000
+                };
+                let changed = conn.execute(
+                    "UPDATE todos SET due_date = ?2, reminded = 0, update_time = MAX(?3,update_time+1) WHERE id = ?1",
+                    rusqlite::params![todo_id, new_due, now_ms()],
                 )
-                .unwrap_or(0);
-            let new_due = if current_due > 0 {
-                current_due + delay * 60_000
-            } else {
-                now_ms() + delay * 60_000
-            };
-            let changed = conn.execute(
-                "UPDATE todos SET due_date = ?2, reminded = 0, update_time = MAX(?3,update_time+1) WHERE id = ?1",
-                rusqlite::params![todo_id, new_due, now_ms()],
-            )
-            .map_err(|e| format!("更新失败: {e}"))?;
-            if changed > 0 {
-                webdav::queue_sync_after_write(&app);
+                .map_err(|e| format!("更新失败: {e}"))?;
+                if changed > 0 {
+                    webdav::queue_sync_after_write(&app);
+                }
+            }
+            "close" => {
+                // 「我知道了」/× 关闭弹窗，标记本轮已提醒
+                conn.execute(
+                    "UPDATE todos SET reminded = 1 WHERE id = ?1",
+                    rusqlite::params![todo_id],
+                )
+                .map_err(|e| format!("更新失败: {e}"))?;
+            }
+            other => {
+                return Err(format!("未知 action: {other}"));
             }
         }
-        "close" => {
-            // 「我知道了」/× 关闭弹窗，标记本轮已提醒
-            conn.execute(
-                "UPDATE todos SET reminded = 1 WHERE id = ?1",
-                rusqlite::params![todo_id],
-            )
-            .map_err(|e| format!("更新失败: {e}"))?;
-        }
-        other => {
-            return Err(format!("未知 action: {other}"));
-        }
-    }
 
-    if let Ok(list_id) = conn.query_row(
-        "SELECT list_id FROM todos WHERE id=?1", [&todo_id], |row| row.get::<_, String>(0),
-    ) {
-        lists::notify_todos(&app, Some(&[&list_id]));
-    }
-    // 让前端自己 close 窗口，Rust 不动（避免 macOS 唤起主窗口）
-    Ok(())
+        if let Ok(list_id) = conn.query_row(
+            "SELECT list_id FROM todos WHERE id=?1", [&todo_id], |row| row.get::<_, String>(0),
+        ) {
+            lists::notify_todos(&app, Some(&[&list_id]));
+        }
+        // 让前端自己 close 窗口，Rust 不动（避免 macOS 唤起主窗口）
+        Ok(())
+    })
+    .await
 }
 
 /// 重新注册全局快捷键（前端修改快捷键设置后调用）
 #[tauri::command]
-fn update_shortcuts(app: AppHandle) -> Result<(), String> {
-    app.global_shortcut()
-        .unregister_all()
-        .map_err(|e| format!("取消注册快捷键失败: {e}"))?;
-    register_all_shortcuts(&app)
+async fn update_shortcuts(app: AppHandle) -> Result<(), String> {
+    static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REGISTRATION.lock().await;
+    background(move || {
+        app.global_shortcut()
+            .unregister_all()
+            .map_err(|e| format!("取消注册快捷键失败: {e}"))?;
+        register_all_shortcuts(&app)
+    })
+    .await
 }
+
+// Serialize changes to the shared wallpaper directory across list windows.
+static WALLPAPER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 将用户选择的背景图片复制到应用数据目录（background/wallpaper.<ext>），
 /// 返回复制后的绝对路径。前端把该路径存入设置，避免把大图以 base64 写进 DB 字段。
 #[tauri::command]
-fn save_background_image(app: AppHandle, src: String) -> Result<String, String> {
-    let src_path = Path::new(&src);
-    if !src_path.is_file() {
-        return Err("源文件不存在或不是文件".into());
-    }
-
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
-    let bg_dir = dir.join("background");
-    fs::create_dir_all(&bg_dir).map_err(|e| format!("创建背景目录失败: {e}"))?;
-
-    // 清理旧文件（扩展名可能不同）
-    if let Ok(entries) = fs::read_dir(&bg_dir) {
-        for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
+async fn save_background_image(app: AppHandle, src: String) -> Result<String, String> {
+    let _guard = WALLPAPER.lock().await;
+    background(move || {
+        let src_path = Path::new(&src);
+        if !src_path.is_file() {
+            return Err("源文件不存在或不是文件".into());
         }
-    }
 
-    let ext = src_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_else(|| "png".to_string());
-    let dest = bg_dir.join(format!("wallpaper.{ext}"));
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+        let bg_dir = dir.join("background");
+        fs::create_dir_all(&bg_dir).map_err(|e| format!("创建背景目录失败: {e}"))?;
 
-    fs::copy(src_path, &dest).map_err(|e| format!("复制背景图片失败: {e}"))?;
+        // 清理旧文件（扩展名可能不同）
+        if let Ok(entries) = fs::read_dir(&bg_dir) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
 
-    Ok(dest.to_string_lossy().to_string())
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_else(|| "png".to_string());
+        let dest = bg_dir.join(format!("wallpaper.{ext}"));
+
+        fs::copy(src_path, &dest).map_err(|e| format!("复制背景图片失败: {e}"))?;
+
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
 }
 
 /// 读取已落盘的背景图片并返回 DataURL，供前端在 CSS 中直接渲染。
 /// 数据库只存路径，避免把大图 base64 写进设置字段。
 #[tauri::command]
-fn read_background_image(path: String) -> Result<String, String> {
-    let p = Path::new(&path);
-    if !p.is_file() {
-        return Err("背景图片文件不存在".into());
-    }
-    let bytes = fs::read(p).map_err(|e| format!("读取背景图片失败: {e}"))?;
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_else(|| "png".to_string());
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        _ => "image/png",
-    };
-    use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(format!("data:{mime};base64,{b64}"))
+async fn read_background_image(path: String) -> Result<String, String> {
+    let _guard = WALLPAPER.lock().await;
+    background(move || {
+        let p = Path::new(&path);
+        if !p.is_file() {
+            return Err("背景图片文件不存在".into());
+        }
+        let bytes = fs::read(p).map_err(|e| format!("读取背景图片失败: {e}"))?;
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_else(|| "png".to_string());
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            "svg" => "image/svg+xml",
+            _ => "image/png",
+        };
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(format!("data:{mime};base64,{b64}"))
+    })
+    .await
 }
 
 /// 删除已保存的背景图片目录（用户清除背景时调用）。
 #[tauri::command]
-fn clear_background_image(app: AppHandle) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
-    let bg_dir = dir.join("background");
-    if bg_dir.is_dir() {
-        let _ = fs::remove_dir_all(&bg_dir);
-    }
-    Ok(())
+async fn clear_background_image(app: AppHandle) -> Result<(), String> {
+    let _guard = WALLPAPER.lock().await;
+    background(move || {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+        let bg_dir = dir.join("background");
+        if bg_dir.is_dir() {
+            let _ = fs::remove_dir_all(&bg_dir);
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -798,7 +830,7 @@ fn register_all_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
                 shortcut.as_str(),
                 move |app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        let _ = widget_windows::toggle_setting(app, action);
+                        widget_windows::schedule_action(app, move |app| widget_windows::toggle_setting(app, action));
                     }
                 },
             ) {
@@ -991,6 +1023,11 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| {
+                    // Quit must not queue behind window creation or database work.
+                    if event.id.as_ref() == "tray_quit" {
+                        app.exit(0);
+                        return;
+                    }
                     widget_windows::schedule_action(app, move |app| {
                         widget_windows::on_tray_menu(app, event.id.as_ref())
                     });
