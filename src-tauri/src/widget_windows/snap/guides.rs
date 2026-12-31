@@ -4,14 +4,14 @@ use std::cell::Cell;
 use windows::{
     core::w,
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{GetSysColorBrush, COLOR_HIGHLIGHT},
         UI::WindowsAndMessaging::*,
     },
 };
 
 thread_local! {
-    static LINES: Cell<[Option<HWND>;4]> = const { Cell::new([None;4]) };
+    static LINES: Cell<[Option<HWND>;2]> = const { Cell::new([None;2]) };
 }
 
 pub(super) fn clear() {
@@ -118,7 +118,7 @@ fn guide_segments(hit: Match, thickness: i32) -> [Option<(i32, i32, i32, i32)>; 
 #[test]
 fn guides_span_both_windows_on_the_dragged_edges() {
     let mut hit = Match {
-        bounds: RECT {
+        bounds: windows::Win32::Foundation::RECT {
             left: 350,
             top: 30,
             right: 650,
