@@ -1,5 +1,5 @@
-//! Interactive moves align positions on release. During resize, adjust only the
-//! dragged edges of Windows' proposed rectangle, never the reference window.
+//! Adjust only the proposed interactive move/resize rectangle. Moving a list
+//! never changes its size, nor does it rearrange any other list.
 mod guides;
 mod layout;
 use std::{cell::RefCell, collections::BTreeMap};
@@ -17,8 +17,6 @@ use windows::Win32::{
 #[derive(Default)]
 struct Widget {
     compact: bool,
-    preview: Option<RECT>,
-    origin: Option<RECT>,
 }
 
 // All widget HWNDs belong to Tauri's UI thread. Never call Tauri or access
@@ -48,75 +46,27 @@ unsafe extern "system" fn callback(
             let result = DefSubclassProc(hwnd, msg, w, l);
             let moving = msg == WM_MOVING;
             if l.0 != 0 && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 {
-                // Windows owns this RECT. Moves only preview the release position.
-                let proposed = &mut *(l.0 as *mut RECT);
+                // WM_MOVING and WM_SIZING both provide a writable screen-space RECT.
+                let proposed = l.0 as *mut RECT;
                 let edge = (!moving).then_some(w.0 as u32);
                 if let Some((hit, dpi)) = snap(hwnd, *proposed, edge) {
-                    if moving {
-                        remember(key, Some(hit.bounds));
-                    }
-                    guides::show(hwnd, hit, dpi, moving);
-                    if !moving {
-                        *proposed = hit.bounds;
-                        return LRESULT(1);
-                    }
-                    return result;
+                    *proposed = hit.bounds;
+                    guides::show(hwnd, hit, dpi);
+                    return LRESULT(1);
                 }
             }
-            remember(key, None);
             guides::clear();
             return result;
         }
-        WM_ENTERSIZEMOVE | WM_CANCELMODE => {
-            guides::clear();
-            let mut rect = RECT::default();
-            let origin =
-                (msg == WM_ENTERSIZEMOVE && GetWindowRect(hwnd, &mut rect).is_ok()).then_some(rect);
-            WIDGETS.with_borrow_mut(|all| {
-                if let Some(item) = all.get_mut(&key) {
-                    item.preview = None;
-                    item.origin = origin;
-                }
-            });
-        }
+        WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE | WM_CANCELMODE => guides::clear(),
         WM_NCDESTROY => {
             guides::clear();
             WIDGETS.with_borrow_mut(|all| all.remove(&key));
             let _ = RemoveWindowSubclass(hwnd, Some(callback), ID);
         }
-        WM_EXITSIZEMOVE => {
-            guides::clear();
-            let preview = WIDGETS.with_borrow(|all| all.get(&key).and_then(|item| item.preview));
-            if let Some(r) = preview {
-                let mut current = RECT::default();
-                if GetAsyncKeyState(VK_MENU.0 as i32) >= 0
-                    && GetWindowRect(hwnd, &mut current).is_ok()
-                    && snap(hwnd, current, None).is_some_and(|(hit, _)| hit.bounds == r)
-                {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
-                }
-            }
-            remember(key, None);
-        }
         _ => {}
     }
     DefSubclassProc(hwnd, msg, w, l)
-}
-
-fn remember(key: isize, preview: Option<RECT>) {
-    WIDGETS.with_borrow_mut(|all| {
-        if let Some(item) = all.get_mut(&key) {
-            item.preview = preview;
-        }
-    });
 }
 
 unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i32)> {
@@ -157,22 +107,7 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i
     let hit = match edge {
         Some(_) if compact => None,
         Some(edge) => resized(current, edge, &others, info.rcWork, dpi),
-        None => {
-            let (origin, previous) = WIDGETS.with_borrow(|all| {
-                all.get(&key)
-                    .map(|w| (w.origin, w.preview))
-                    .unwrap_or_default()
-            });
-            layout::arrange(
-                current,
-                &others,
-                info.rcWork,
-                dpi,
-                compact,
-                origin,
-                previous,
-            )
-        }
+        None => layout::arrange(current, &others, info.rcWork, dpi),
     }?;
     Some((hit, dpi))
 }
@@ -180,6 +115,7 @@ unsafe fn snap(hwnd: HWND, current: RECT, edge: Option<u32>) -> Option<(Match, i
 #[derive(Clone, Copy)]
 struct Match {
     bounds: RECT,
+    gaps: [Option<layout::Gaps>; 2],
     horizontal: Option<(i32, i32, i32)>, // x range and y
     vertical: Option<(i32, i32, i32)>,   // y range and x
 }
@@ -266,6 +202,7 @@ fn resized(src: RECT, edge: u32, others: &[(RECT, bool)], area: RECT, dpi: i32) 
     });
     (horizontal.is_some() || vertical.is_some()).then_some(Match {
         bounds: out,
+        gaps: [None; 2],
         horizontal,
         vertical,
     })

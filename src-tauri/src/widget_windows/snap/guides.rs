@@ -4,20 +4,18 @@ use std::cell::Cell;
 use windows::{
     core::w,
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{GetSysColorBrush, COLOR_HIGHLIGHT},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Gdi::*,
         UI::WindowsAndMessaging::*,
     },
 };
 
 thread_local! {
-    static PREVIEW: Cell<Option<HWND>> = const { Cell::new(None) };
-    static LINES: Cell<[Option<HWND>;2]> = const { Cell::new([None;2]) };
+    static LINES: Cell<[Option<HWND>;10]> = const { Cell::new([None;10]) };
 }
 
 pub(super) fn clear() {
-    hide_preview();
-    let lines = LINES.replace([None; 2]);
+    let lines = LINES.replace([None; 10]);
     for line in lines.into_iter().flatten() {
         unsafe {
             let _ = DestroyWindow(line);
@@ -26,6 +24,49 @@ pub(super) fn clear() {
 }
 
 unsafe extern "system" fn guide_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_PAINT {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        let value = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        // COLORREF is stored in BGR order. A negative value denotes a gap bar.
+        let brush = CreateSolidBrush(COLORREF(if value == 0 { 0x4242ef } else { 0x8726dd }));
+        FillRect(dc, &rect, brush);
+        let _ = DeleteObject(brush.into());
+        if value > 0 {
+            let font = CreateFontW(
+                -rect.bottom * 2 / 3,
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                w!("Segoe UI"),
+            );
+            let old = SelectObject(dc, font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0xffffff));
+            let mut text: Vec<u16> = value.to_string().encode_utf16().collect();
+            DrawTextW(
+                dc,
+                &mut text,
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+        }
+        let _ = EndPaint(hwnd, &ps);
+        return LRESULT(0);
+    }
     DefWindowProcW(hwnd, msg, w, l)
 }
 
@@ -38,7 +79,6 @@ unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
             lpszClassName: class,
             hInstance: instance,
             lpfnWndProc: Some(guide_proc),
-            hbrBackground: GetSysColorBrush(COLOR_HIGHLIGHT),
             ..Default::default()
         });
     });
@@ -61,41 +101,47 @@ unsafe fn create(owner: HWND, alpha: u8) -> Option<HWND> {
     Some(line)
 }
 
-fn hide_preview() {
-    if let Some(h) = PREVIEW.take() {
-        unsafe {
-            let _ = DestroyWindow(h);
-        }
-    }
-}
-
-pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32, moving: bool) {
-    if moving {
-        if let Some(h) = PREVIEW.get().or_else(|| create(owner, 62)) {
-            PREVIEW.set(Some(h));
-            let r = hit.bounds;
-            let _ = SetWindowPos(
-                h,
-                Some(HWND_TOPMOST),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-    } else {
-        hide_preview();
-    }
+pub(super) unsafe fn show(owner: HWND, hit: Match, dpi: i32) {
     let mut lines = LINES.get();
-    let thickness = (2 * dpi / 96).max(2);
-    let segments = guide_segments(hit, thickness);
-    for (slot, segment) in lines.iter_mut().zip(segments) {
-        if let Some((x, y, w, h)) = segment {
+    let px = |v: i32| ((v * dpi + 48) / 96).max(1);
+    let thickness = px(1);
+    let mut overlays = [None; 10];
+    for (slot, segment) in overlays.iter_mut().zip(guide_segments(hit, thickness)) {
+        *slot = segment.map(|rect| (rect, 0isize));
+    }
+    for (axis, gap) in hit.gaps.iter().enumerate() {
+        let Some(gap) = gap else {
+            continue;
+        };
+        for (i, (a, b)) in gap.spans.into_iter().enumerate() {
+            let slot = 2 + axis * 4 + i * 2;
+            let mid = a + (b - a) / 2;
+            let c = gap.cross;
+            let (bar, label) = if axis == 0 {
+                (
+                    (a, c, b - a, thickness),
+                    (mid - px(16), c - px(21), px(32), px(18)),
+                )
+            } else {
+                (
+                    (c, a, thickness, b - a),
+                    (c + px(3), mid - px(9), px(32), px(18)),
+                )
+            };
+            overlays[slot] = Some((bar, -1));
+            overlays[slot + 1] = Some((label, (((b - a) * 96 + dpi / 2) / dpi).max(1) as isize));
+        }
+    }
+    for (slot, segment) in lines.iter_mut().zip(overlays) {
+        if let Some(((x, y, w, h), value)) = segment {
             if slot.is_none() {
-                *slot = create(owner, 235);
+                *slot = create(owner, 245);
             }
             if let Some(line) = *slot {
+                if GetWindowLongPtrW(line, GWLP_USERDATA) != value {
+                    SetWindowLongPtrW(line, GWLP_USERDATA, value);
+                    let _ = InvalidateRect(Some(line), None, false);
+                }
                 let _ = SetWindowPos(
                     line,
                     Some(HWND_TOPMOST),
@@ -118,7 +164,7 @@ fn guide_segments(hit: Match, thickness: i32) -> [Option<(i32, i32, i32, i32)>; 
         hit.horizontal.map(|(start, end, y)| {
             (
                 start,
-                if y == hit.bounds.top {
+                if y != hit.bounds.bottom {
                     y
                 } else {
                     y - thickness
@@ -129,7 +175,7 @@ fn guide_segments(hit: Match, thickness: i32) -> [Option<(i32, i32, i32, i32)>; 
         }),
         hit.vertical.map(|(start, end, x)| {
             (
-                if x == hit.bounds.left {
+                if x != hit.bounds.right {
                     x
                 } else {
                     x - thickness
@@ -145,6 +191,7 @@ fn guide_segments(hit: Match, thickness: i32) -> [Option<(i32, i32, i32, i32)>; 
 #[test]
 fn guides_span_both_windows_on_the_dragged_edges() {
     let mut hit = Match {
+        gaps: [None; 2],
         bounds: windows::Win32::Foundation::RECT {
             left: 350,
             top: 30,
